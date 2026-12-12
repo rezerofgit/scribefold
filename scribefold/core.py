@@ -19,6 +19,7 @@ DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
         ".idea",
         ".vscode",
         "__pycache__",
+        ".pytest_cache",
         "node_modules",
         "target",
         "build",
@@ -345,7 +346,7 @@ def read_text_file(
             text = replaced
 
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    
+
     if max_file_chars > 0 and len(text) > max_file_chars:
         text = text[:max_file_chars] + "\n\n... [文件内容超过单文件读取上限，已截断] ..."
 
