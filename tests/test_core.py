@@ -1,0 +1,155 @@
+"""Scribefold v0.1 核心处理逻辑单元测试。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import pytest
+
+from scribefold.core import (
+    DEFAULT_IGNORE_DIRS,
+    build_directory_tree,
+    fence_for_content,
+    generate_markdown_volumes,
+    read_text_file,
+    run_project_export,
+    scan_project,
+)
+
+
+def _write_file(base: Path, rel: str, data: bytes | str) -> Path:
+    target = base / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, bytes):
+        target.write_bytes(data)
+    else:
+        target.write_text(data, encoding="utf-8")
+    return target
+
+
+def test_scan_nested_empty_and_ignored_dirs(tmp_path: Path) -> None:
+    project = tmp_path / "demo_proj"
+    _write_file(project, "src/Main.java", "public class Main {}")
+    _write_file(project, "src/nested/deep/Helper.java", "class Helper {}")
+    _write_file(project, "empty_dir/sub_empty/.keep", "")
+    (project / "empty_dir" / "sub_empty" / ".keep").unlink()
+
+    for ignored in sorted(DEFAULT_IGNORE_DIRS):
+        _write_file(project, f"{ignored}/ignored.txt", "should ignore")
+
+    _write_file(project, "web/app.min.js", "console.log(1)")
+    _write_file(project, "logs/app.log", "info")
+    _write_file(project, "yarn.lock", "lock")
+
+    scan = scan_project(project)
+    rels = [f.rel_path for f in scan.files]
+
+    assert "src/Main.java" in rels
+    assert "src/nested/deep/Helper.java" in rels
+    assert all(not r.startswith(f"{d}/") for d in DEFAULT_IGNORE_DIRS for r in rels)
+    assert "web/app.min.js" not in rels
+    assert "logs/app.log" not in rels
+    assert "yarn.lock" not in rels
+
+
+def test_read_text_handles_binary_utf8_bom_and_chinese_paths(tmp_path: Path) -> None:
+    project = tmp_path / "中文 项目"
+    _write_file(project, "说明 文档/utf8.md", "# 标题\n你好世界")
+    _write_file(project, "说明 文档/bom.txt", b"\xef\xbb\xbf" + "BOM文本内容".encode("utf-8"))
+    _write_file(project, "说明 文档/binary.bin", b"\x89PNG\r\n\x1a\n\x00\x00\x00IHDR")
+
+    scan = scan_project(project)
+    by_rel = {f.rel_path: f for f in scan.files}
+
+    assert set(by_rel.keys()) == {
+    "说明 文档/bom.txt",
+    "说明 文档/utf8.md",
+    }
+
+    utf8_text, kind1, _ = read_text_file(by_rel["说明 文档/utf8.md"].abs_path)
+    assert kind1 is None
+    assert utf8_text == "# 标题\n你好世界"
+
+    bom_text, kind2, _ = read_text_file(by_rel["说明 文档/bom.txt"].abs_path)
+    assert kind2 is None
+    assert bom_text == "BOM文本内容"
+
+    bin_text, kind3, _ = read_text_file(project / "说明 文档" / "binary.bin")
+    assert bin_text is None
+    assert kind3 == "binary"
+
+
+def test_unreadable_file_does_not_crash_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "perm_proj"
+    out_dir = tmp_path / "out"
+    _write_file(project, "ok.py", "print('ok')\n")
+    _write_file(project, "blocked.py", "print('secret')\n")
+
+    original_read_bytes = Path.read_bytes
+
+    def fake_read_bytes(self: Path) -> bytes:
+        if self.name == "blocked.py":
+            raise PermissionError("Access is denied")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+
+    result = run_project_export(project, out_dir)
+    assert result.stats.included_files == 1
+    assert result.stats.skipped_read_error == 1
+    assert len(result.written_paths) == 1
+
+    exported_text = result.written_paths[0].read_text(encoding="utf-8")
+    assert "ok.py" in exported_text
+    assert "blocked.py" not in exported_text
+
+def test_dynamic_fence_for_backticks() -> None:
+    sample = "这里包含三引号 ```python\nprint(1)\n```\n和四引号 ````\nhi\n````"
+    fence = fence_for_content(sample)
+    assert len(fence) >= 5
+    assert fence == "`" * 5
+
+
+def test_volumes_preserve_files_and_handle_oversized_single_file(tmp_path: Path) -> None:
+    project = tmp_path / "big_proj"
+    out_dir = tmp_path / "out"
+
+    _write_file(project, "a.py", "x = 1\n" * 80)
+    _write_file(project, "b.py", "y = 2\n" * 80)
+    # 单个文件超过 max_chars，应当完整保留在独立卷中，不被截断
+    huge_content = "z = 'A'\n" * 2000
+    _write_file(project, "huge.py", huge_content)
+    _write_file(project, "c.py", "w = 3\n" * 80)
+
+    result = run_project_export(project, out_dir, max_chars=1200)
+
+    assert len(result.volumes) >= 2
+    assert len(result.written_paths) == len(result.volumes)
+    assert all(p.exists() for p in result.written_paths)
+
+    all_exported = "\n".join(p.read_text(encoding="utf-8") for p in result.written_paths)
+    for rel in ("a.py", "b.py", "huge.py", "c.py"):
+        assert f"### {rel}" in all_exported
+
+    assert "huge.py" in result.stats.oversized_files
+    # 验证目录树与实际纳入文件数量一致
+    for vol in result.volumes:
+        assert f"- 文件数量：4" in vol.content
+        tree = build_directory_tree(["a.py", "b.py", "c.py", "huge.py"], root_label="big_proj/")
+        assert tree in vol.content
+
+
+def test_generate_markdown_volumes_unit_consistency() -> None:
+    items = [
+        ("src/App.java", "class App {}"),
+        ("README.md", "# Demo"),
+    ]
+    volumes, oversized = generate_markdown_volumes("demo", items, max_chars=50_000)
+    assert oversized == []
+    assert len(volumes) == 1
+    assert volumes[0].char_count == len(volumes[0].content)
+    assert "### README.md" in volumes[0].content
+    assert "### src/App.java" in volumes[0].content

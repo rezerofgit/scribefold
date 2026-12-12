@@ -1,0 +1,43 @@
+"""Scribefold（折简）核心包。"""
+
+from .core import (
+    DEFAULT_IGNORE_DIRS,
+    DEFAULT_IGNORE_EXTS,
+    DEFAULT_IGNORE_FILES,
+    DEFAULT_MAX_CHARS,
+    LANG_MAP,
+    FileEntry,
+    GenerateResult,
+    GenerateStats,
+    MarkdownVolume,
+    ScanIssue,
+    ScanResult,
+    build_directory_tree,
+    detect_language,
+    fence_for_content,
+    generate_markdown_volumes,
+    read_text_file,
+    run_project_export,
+    scan_project,
+)
+
+__all__ = [
+    "DEFAULT_IGNORE_DIRS",
+    "DEFAULT_IGNORE_EXTS",
+    "DEFAULT_IGNORE_FILES",
+    "DEFAULT_MAX_CHARS",
+    "LANG_MAP",
+    "FileEntry",
+    "GenerateResult",
+    "GenerateStats",
+    "MarkdownVolume",
+    "ScanIssue",
+    "ScanResult",
+    "build_directory_tree",
+    "detect_language",
+    "fence_for_content",
+    "generate_markdown_volumes",
+    "read_text_file",
+    "run_project_export",
+    "scan_project",
+]
