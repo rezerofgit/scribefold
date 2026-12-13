@@ -1,4 +1,4 @@
-"""Scribefold（折简）v0.1 核心处理逻辑（仅使用 Python 标准库）。"""
+"""Scribefold（折简）核心处理逻辑（仅使用 Python 标准库）。"""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ from datetime import datetime
 import fnmatch
 import os
 from pathlib import Path
+import threading
 from typing import Callable, Iterable, Sequence
 
 DEFAULT_MAX_CHARS = 100_000
-DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB，防超大文本文件导致内存暴涨
 BINARY_PROBE_BYTES = 8192
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
@@ -41,6 +42,15 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
     "*.min.css",
     "*.lock",
     "*.log",
+)
+
+DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*secret*",
+    "*credentials*",
 )
 
 DEFAULT_IGNORE_EXTS: frozenset[str] = frozenset(
@@ -127,6 +137,10 @@ LANG_MAP: dict[str, str] = {
 }
 
 
+class TaskCancelledError(Exception):
+    """任务被用户主动取消时抛出的异常。"""
+
+
 @dataclass(frozen=True)
 class FileEntry:
     """扫描到的候选文件元数据。"""
@@ -136,6 +150,8 @@ class FileEntry:
     name: str
     ext: str
     size: int
+    file_type: str = "text"
+    is_sensitive: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,7 +160,7 @@ class ScanIssue:
 
     rel_path: str
     reason: str
-    kind: str  # "dir_error" | "binary" | "read_error"
+    kind: str  # "dir_error" | "binary" | "read_error" | "sensitive"
 
 
 @dataclass
@@ -179,6 +195,7 @@ class GenerateStats:
     included_files: int = 0
     skipped_binary: int = 0
     skipped_read_error: int = 0
+    skipped_sensitive: int = 0
     ignored_items: int = 0
     oversized_files: list[str] = field(default_factory=list)
     issues: list[ScanIssue] = field(default_factory=list)
@@ -193,6 +210,28 @@ class GenerateResult:
     volumes: list[MarkdownVolume]
     written_paths: list[Path]
     stats: GenerateStats
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("任务已被用户取消")
+
+
+def is_sensitive_file(
+    rel_path: str,
+    filename: str,
+    sensitive_patterns: Sequence[str] = DEFAULT_SENSITIVE_PATTERNS,
+) -> bool:
+    """基于文件名与相对路径的基础敏感文件识别（大小写不敏感）。"""
+    lower_name = filename.lower()
+    lower_rel = rel_path.lower()
+    for pat in sensitive_patterns:
+        lower_pat = pat.lower()
+        if fnmatch.fnmatchcase(lower_name, lower_pat) or fnmatch.fnmatchcase(
+            lower_rel, lower_pat
+        ):
+            return True
+    return False
 
 
 def _is_ignored_file(
@@ -210,6 +249,12 @@ def _is_ignored_file(
     return any(fnmatch.fnmatchcase(lower_name, pat.lower()) for pat in ignore_patterns)
 
 
+def detect_language(rel_path: str) -> str:
+    """根据文件扩展名推断代码围栏语言标识。"""
+    suffix = Path(rel_path).suffix.lower()
+    return LANG_MAP.get(suffix, "")
+
+
 def scan_project(
     root_dir: str | Path,
     *,
@@ -217,9 +262,11 @@ def scan_project(
     ignore_files: Iterable[str] | None = None,
     ignore_exts: Iterable[str] | None = None,
     ignore_patterns: Sequence[str] = DEFAULT_IGNORE_PATTERNS,
+    sensitive_patterns: Sequence[str] = DEFAULT_SENSITIVE_PATTERNS,
     exclude_paths: Iterable[str | Path] = (),
+    cancel_event: threading.Event | None = None,
 ) -> ScanResult:
-    """递归扫描项目目录，保留层级顺序并应用集中管理的忽略规则。"""
+    """递归扫描项目目录，保留层级顺序并标记敏感文件。"""
     root = Path(root_dir).resolve()
     if not root.exists() or not root.is_dir():
         raise NotADirectoryError(f"项目目录不存在或不是有效目录：{root}")
@@ -248,9 +295,8 @@ def scan_project(
             )
         )
 
-    for dirpath, dirnames, filenames in os.walk(
-        root, topdown=True, onerror=on_walk_error
-    ):
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=on_walk_error):
+        _check_cancelled(cancel_event)
         current_dir = Path(dirpath).resolve()
 
         kept_dirs: list[str] = []
@@ -263,6 +309,7 @@ def scan_project(
         dirnames[:] = kept_dirs
 
         for fn in sorted(filenames):
+            _check_cancelled(cancel_event)
             full_path = current_dir / fn
             resolved_file = full_path.resolve()
             if resolved_file in excluded_resolved:
@@ -288,6 +335,10 @@ def scan_project(
                 continue
 
             rel_path = full_path.relative_to(root).as_posix()
+            lang = detect_language(rel_path)
+            file_type = lang or (ext.lstrip(".").lower() if ext else "text")
+            sensitive = is_sensitive_file(rel_path, fn, sensitive_patterns)
+
             result.files.append(
                 FileEntry(
                     rel_path=rel_path,
@@ -295,6 +346,8 @@ def scan_project(
                     name=fn,
                     ext=ext,
                     size=stat.st_size,
+                    file_type=file_type,
+                    is_sensitive=sensitive,
                 )
             )
 
@@ -341,7 +394,6 @@ def read_text_file(
     text: str | None = None
     last_error: Exception | None = None
 
-    # 优先处理 UTF-8 与 UTF-8 BOM；若失败，再尝试常见文本编码回退
     for encoding in ("utf-8-sig", "gb18030", "utf-16", "latin-1"):
         try:
             text = raw.decode(encoding)
@@ -350,7 +402,6 @@ def read_text_file(
             last_error = exc
 
     if text is None:
-        # 最终兜底：严格检测 UTF-8 替换比例，避免乱码静默混入
         replaced = raw.decode("utf-8", errors="replace")
         replacement_count = replaced.count("\ufffd")
         if replacement_count == 0:
@@ -365,17 +416,9 @@ def read_text_file(
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     if max_file_chars is not None and max_file_chars > 0 and len(text) > max_file_chars:
-        text = (
-            text[:max_file_chars] + "\n\n... [文件内容超过单文件读取上限，已截断] ..."
-        )
+        text = text[:max_file_chars] + "\n\n... [文件内容超过单文件读取上限，已截断] ..."
 
     return text, None, None
-
-
-def detect_language(rel_path: str) -> str:
-    """根据文件扩展名推断代码围栏语言标识。"""
-    suffix = Path(rel_path).suffix.lower()
-    return LANG_MAP.get(suffix, "")
 
 
 def fence_for_content(content: str) -> str:
@@ -411,7 +454,6 @@ def build_directory_tree(rel_paths: Sequence[str], root_label: str = ".") -> str
     lines: list[str] = [root_label]
 
     def _walk(node: dict[str, object], prefix: str) -> None:
-        # 目录优先，同级按名称排序
         entries = sorted(
             node.items(),
             key=lambda kv: (kv[1] is None, kv[0].lower(), kv[0]),
@@ -473,15 +515,7 @@ def generate_markdown_volumes(
     max_chars: int = DEFAULT_MAX_CHARS,
     generated_at: str | None = None,
 ) -> tuple[list[MarkdownVolume], list[str]]:
-    """将 `(rel_path, content)` 序列按字符数分卷生成 Markdown。
-
-    分卷规则：
-    1. 统一按 Python 字符串长度 `len(...)` 统计；
-    2. 目录树、标题与文件内容均计入单卷字符数限制；
-    3. 优先保证单个文件内容完整，不随意拆分单个文件；
-    4. 若当前卷已有内容且加入新文件会超过 `max_chars`，则开启下一卷；
-       若单个文件块本身超过 `max_chars`，允许写入独立一卷并记录提示。
-    """
+    """将 `(rel_path, content)` 序列按字符数分卷生成 Markdown。"""
     if max_chars <= 0:
         raise ValueError("单卷最大字符数必须大于 0")
 
@@ -499,7 +533,6 @@ def generate_markdown_volumes(
             oversized_files.append(rel_path)
         blocks.append((rel_path, block, is_oversized))
 
-    # 先按分卷边界分组，再回填准确的总卷数（total_volumes）
     groups: list[list[tuple[str, str, bool]]] = []
     current_group: list[tuple[str, str, bool]] = []
 
@@ -525,7 +558,6 @@ def generate_markdown_volumes(
                 current_group.append((rel_path, block, is_oversized))
                 continue
 
-            # 用当前暂定总卷数估算是否超限
             tentative_total = len(groups) + 1
             tentative_idx = len(groups) + 1
             projected = _estimate_chars(
@@ -577,43 +609,42 @@ def generate_markdown_volumes(
     return volumes, oversized_files
 
 
-def run_project_export(
-    root_dir: str | Path,
+def export_scanned_files(
+    scan: ScanResult,
+    selected_files: Sequence[FileEntry],
     output_dir: str | Path,
     *,
     max_chars: int = DEFAULT_MAX_CHARS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_file_chars: int | None = None,
-    ignore_dirs: Iterable[str] | None = None,
-    ignore_files: Iterable[str] | None = None,
-    ignore_exts: Iterable[str] | None = None,
-    ignore_patterns: Sequence[str] = DEFAULT_IGNORE_PATTERNS,
     on_progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> GenerateResult:
-    """执行完整的扫描、读取、分卷与本地 Markdown 文件写入。"""
+    """基于已确认的扫描清单执行读取、分卷与原子落盘写入。
+
+    若中途取消或发生异常，自动清理未完成的临时文件，不残留残缺结果，
+    也不删除输出目录中已有的其他文件。
+    """
+    _check_cancelled(cancel_event)
+
     out_path = Path(output_dir).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
-    if on_progress:
-        on_progress("正在扫描项目目录...")
-
-    scan = scan_project(
-        root_dir,
-        ignore_dirs=ignore_dirs,
-        ignore_files=ignore_files,
-        ignore_exts=ignore_exts,
-        ignore_patterns=ignore_patterns,
-        exclude_paths=[out_path],
+    selected_set = {entry.rel_path for entry in selected_files}
+    skipped_sensitive = sum(
+        1 for f in scan.files if f.is_sensitive and f.rel_path not in selected_set
     )
 
     stats = GenerateStats(
         scanned_files=len(scan.files),
+        skipped_sensitive=skipped_sensitive,
         ignored_items=scan.ignored_count,
         issues=list(scan.issues),
     )
 
     text_items: list[tuple[str, str]] = []
-    for entry in scan.files:
+    for entry in selected_files:
+        _check_cancelled(cancel_event)
         if on_progress:
             on_progress(f"正在读取：{entry.rel_path}")
         content, skip_kind, skip_reason = read_text_file(
@@ -636,6 +667,7 @@ def run_project_export(
             continue
         text_items.append((entry.rel_path, content))
 
+    _check_cancelled(cancel_event)
     stats.included_files = len(text_items)
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -650,13 +682,30 @@ def run_project_export(
     )
     stats.oversized_files = oversized
 
-    written_paths: list[Path] = []
-    for vol in volumes:
-        target_file = out_path / vol.filename
-        target_file.write_text(vol.content, encoding="utf-8")
-        written_paths.append(target_file)
-        if on_progress:
-            on_progress(f"已写入：{target_file.name}（{vol.char_count} 字符）")
+    temp_pairs: list[tuple[Path, Path, int]] = []
+    try:
+        for vol in volumes:
+            _check_cancelled(cancel_event)
+            final_file = out_path / vol.filename
+            temp_file = out_path / f".scribefold_tmp_{vol.filename}"
+            temp_file.write_text(vol.content, encoding="utf-8")
+            temp_pairs.append((temp_file, final_file, vol.char_count))
+
+        _check_cancelled(cancel_event)
+        written_paths: list[Path] = []
+        for temp_file, final_file, char_count in temp_pairs:
+            temp_file.replace(final_file)
+            written_paths.append(final_file)
+            if on_progress:
+                on_progress(f"已写入：{final_file.name}（{char_count} 字符）")
+    except BaseException:
+        for temp_file, _, _ in temp_pairs:
+            try:
+                if temp_file.exists():
+                    temp_file.unlink()
+            except OSError:
+                pass
+        raise
 
     return GenerateResult(
         project_name=scan.project_name,
@@ -664,4 +713,52 @@ def run_project_export(
         volumes=volumes,
         written_paths=written_paths,
         stats=stats,
+    )
+
+
+def run_project_export(
+    root_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_file_chars: int | None = None,
+    ignore_dirs: Iterable[str] | None = None,
+    ignore_files: Iterable[str] | None = None,
+    ignore_exts: Iterable[str] | None = None,
+    ignore_patterns: Sequence[str] = DEFAULT_IGNORE_PATTERNS,
+    include_sensitive: bool = False,
+    on_progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> GenerateResult:
+    """一步执行扫描、默认排除敏感文件、读取、分卷与本地写入。"""
+    out_path = Path(output_dir).resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    if on_progress:
+        on_progress("正在扫描项目目录...")
+
+    scan = scan_project(
+        root_dir,
+        ignore_dirs=ignore_dirs,
+        ignore_files=ignore_files,
+        ignore_exts=ignore_exts,
+        ignore_patterns=ignore_patterns,
+        exclude_paths=[out_path],
+        cancel_event=cancel_event,
+    )
+
+    selected = [
+        entry for entry in scan.files if include_sensitive or not entry.is_sensitive
+    ]
+
+    return export_scanned_files(
+        scan,
+        selected,
+        out_path,
+        max_chars=max_chars,
+        max_file_bytes=max_file_bytes,
+        max_file_chars=max_file_chars,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
     )

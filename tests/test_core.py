@@ -5,13 +5,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+import threading
+
 import pytest
 
 from scribefold.core import (
     DEFAULT_IGNORE_DIRS,
+    TaskCancelledError,
     build_directory_tree,
+    export_scanned_files,
     fence_for_content,
     generate_markdown_volumes,
+    is_sensitive_file,
     read_text_file,
     run_project_export,
     scan_project,
@@ -189,3 +194,90 @@ def test_file_exceeding_byte_limit_is_skipped_safely(tmp_path: Path) -> None:
     assert result.stats.included_files == 1
     assert result.stats.skipped_read_error == 1
     assert any("体积过大" in issue.reason for issue in result.stats.issues)
+
+def test_sensitive_files_are_detected_and_excluded_by_default(tmp_path: Path) -> None:
+    project = tmp_path / "sec_proj"
+    out_dir = tmp_path / "out"
+
+    _write_file(project, "app.py", "print('hello')\n")
+    _write_file(project, ".env", "API_KEY=123\n")
+    _write_file(project, ".env.production", "DB_PASS=abc\n")
+    _write_file(project, "certs/server.key", "PRIVATE KEY\n")
+    _write_file(project, "config/my_secret.json", '{"token": "x"}\n')
+    _write_file(project, "auth/credentials.yaml", "user: admin\n")
+
+    scan = scan_project(project)
+    by_rel = {f.rel_path: f for f in scan.files}
+
+    assert by_rel["app.py"].is_sensitive is False
+    for rel in (
+        ".env",
+        ".env.production",
+        "certs/server.key",
+        "config/my_secret.json",
+        "auth/credentials.yaml",
+    ):
+        assert by_rel[rel].is_sensitive is True
+        assert is_sensitive_file(rel, Path(rel).name) is True
+
+    result = run_project_export(project, out_dir)
+    assert result.stats.included_files == 1
+    assert result.stats.skipped_sensitive == 5
+    exported = result.written_paths[0].read_text(encoding="utf-8")
+    assert "app.py" in exported
+    assert "API_KEY=123" not in exported
+
+
+def test_export_scanned_files_respects_manual_selection(tmp_path: Path) -> None:
+    project = tmp_path / "select_proj"
+    out_dir = tmp_path / "out"
+
+    _write_file(project, "keep.py", "a = 1\n")
+    _write_file(project, "drop.py", "b = 2\n")
+    _write_file(project, ".env", "SECRET=1\n")
+
+    scan = scan_project(project)
+    # 模拟用户在预览界面只勾选 keep.py，排除 drop.py 和 .env
+    selected = [f for f in scan.files if f.rel_path == "keep.py"]
+
+    result = export_scanned_files(scan, selected, out_dir)
+    assert result.stats.included_files == 1
+    assert result.stats.skipped_sensitive == 1
+    exported = result.written_paths[0].read_text(encoding="utf-8")
+    assert "### keep.py" in exported
+    assert "### drop.py" not in exported
+    assert "SECRET=1" not in exported
+
+
+def test_cancel_export_cleans_temp_files_and_preserves_existing(tmp_path: Path) -> None:
+    project = tmp_path / "cancel_proj"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 输出目录中原本就有的文件，取消时绝不能被误删
+    existing_file = out_dir / "existing_notes.md"
+    existing_file.write_text("do not delete", encoding="utf-8")
+
+    _write_file(project, "a.py", "a = 1\n")
+    _write_file(project, "b.py", "b = 2\n")
+
+    scan = scan_project(project)
+    cancel_event = threading.Event()
+
+    def progress_and_cancel(msg: str) -> None:
+        if msg.startswith("正在读取："):
+            cancel_event.set()
+
+    with pytest.raises(TaskCancelledError):
+        export_scanned_files(
+            scan,
+            scan.files,
+            out_dir,
+            on_progress=progress_and_cancel,
+            cancel_event=cancel_event,
+        )
+
+    assert existing_file.exists()
+    assert existing_file.read_text(encoding="utf-8") == "do not delete"
+    assert not any(p.name.startswith(".scribefold_tmp_") for p in out_dir.iterdir())
+    assert not (out_dir / "cancel_proj_context.md").exists()
