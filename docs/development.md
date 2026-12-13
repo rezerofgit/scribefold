@@ -11,6 +11,7 @@
 - **核心依赖**：
   - 核心处理模块 `scribefold/core.py` 仅使用 Python 标准库。
   - GUI 主题依赖 `sv-ttk>=2.6.0`（见 `requirements.txt`；若未安装，GUI 会自动回退到 Tkinter 默认主题）。
+  - 文件夹拖拽为可选增强，若安装 `tkinterdnd2` 则自动启用，未安装不影响核心功能。
   - 单元测试依赖 `pytest`。
 
 ---
@@ -39,6 +40,8 @@ pip install -r requirements.txt
 pip install pytest
 ```
 
+> 如需启用文件夹拖拽功能，额外安装：`pip install tkinterdnd2`
+
 ---
 
 ## 三、启动与测试命令
@@ -55,14 +58,16 @@ python -m scribefold
 python -m pytest -v
 ```
 
-当前 `tests/test_core.py` 覆盖以下核心场景：
+当前 `tests/test_core.py`（共 11 项用例）覆盖以下核心场景：
 
 - 多层嵌套目录、空目录及默认忽略目录/文件模式过滤
 - 中文与空格路径、UTF-8 / UTF-8 BOM 读取、二进制文件跳过及 `\r\n` 换行符归一化
 - 不可读文件异常容错（通过 `monkeypatch` 模拟 `PermissionError`，跨平台运行）
 - 动态代码块围栏（含连续反引号内容）
-- 多卷拆分、超长单文件（>200,000 字符）完整保留不截断
+- 多卷拆分、单卷与多卷头部文件数格式、超长单文件（>200,000 字符）完整保留不截断
 - 超过单文件字节上限时的安全跳过
+- 敏感文件默认识别与排除、基于扫描清单的手动勾选导出
+- 任务取消时清理临时文件且保留输出目录已有文件
 
 ---
 
@@ -77,7 +82,7 @@ python -m pytest -v
    - 线程间通信统一通过 `queue.Queue` + 主线程 `root.after()` 轮询完成。
 
 3. **保持单文件完整性**
-   - 正常导出流程中不要向 `run_project_export()` 传入会静默截断源码的 `max_file_chars` 限制；内存保护由 `max_file_bytes` 前置拦截承担。
+   - 正常导出流程中不要向 `export_scanned_files()` 传入会静默截断源码的 `max_file_chars` 限制；内存保护由 `max_file_bytes` 前置拦截承担。
 
 4. **本地隐私边界**
    - 禁止引入自动联网、文件上传或外部 AI API 调用。
@@ -90,5 +95,5 @@ python -m pytest -v
 
 ## 五、打包方式说明
 
-- **当前状态（v0.2）**：项目目前通过 Python 源码直接运行（`python -m scribefold`），仓库中**尚未包含** PyInstaller 打包脚本、`.spec` 配置文件或可执行程序图标。
+- **当前状态（v0.3）**：项目目前通过 Python 源码直接运行（`python -m scribefold`），仓库中**尚未包含** PyInstaller 打包脚本、`.spec` 配置文件或可执行程序图标。
 - **计划方案（v0.4 MVP）**：计划使用 PyInstaller 构建 Windows 免安装可执行文件（先验证 `--onedir` 目录模式，再评估 `--onefile` 单文件模式与杀毒软件兼容性，并在无 Python 环境的 Windows 机器上完成验证）。在相关配置落地前，不提供预构建 EXE 打包命令。
