@@ -443,15 +443,20 @@ def _build_volume_header(
     volume_index: int,
     total_volumes: int,
     file_count: int,
+    volume_file_count: int,
     generated_at: str,
     tree_text: str,
 ) -> str:
+    if total_volumes > 1:
+        count_line = f"- 文件数量：{file_count}（本卷 {volume_file_count} 个）\n"
+    else:
+        count_line = f"- 文件数量：{file_count}\n"
     return (
         "# Project Context\n\n"
         "## Project Information\n\n"
         f"- 项目名称：{project_name}\n"
         f"- 卷号：第 {volume_index} / {total_volumes} 卷\n"
-        f"- 文件数量：{file_count}\n"
+        f"{count_line}"
         f"- 生成时间：{generated_at}\n\n"
         "## Project Structure\n\n"
         "```\n"
@@ -506,6 +511,7 @@ def generate_markdown_volumes(
             volume_index=vol_idx,
             total_volumes=total_vols,
             file_count=len(sorted_items),
+            volume_file_count=len(group),
             generated_at=timestamp,
             tree_text=tree_text,
         )
@@ -543,6 +549,7 @@ def generate_markdown_volumes(
             volume_index=idx,
             total_volumes=total_volumes,
             file_count=len(sorted_items),
+            volume_file_count=len(group),
             generated_at=timestamp,
             tree_text=tree_text,
         )
