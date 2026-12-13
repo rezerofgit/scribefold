@@ -153,3 +153,39 @@ def test_generate_markdown_volumes_unit_consistency() -> None:
     assert volumes[0].char_count == len(volumes[0].content)
     assert "### README.md" in volumes[0].content
     assert "### src/App.java" in volumes[0].content
+
+def test_large_file_over_200k_chars_is_not_truncated(tmp_path: Path) -> None:
+    project = tmp_path / "large_code_proj"
+    out_dir = tmp_path / "out"
+
+    # 构造超过 200,000 字符的源码文件，末尾带唯一标记验证未被截断
+    tail_marker = "# END_OF_LARGE_FILE_MARKER"
+    huge_content = ("x = 1234567890\n" * 15_000) + tail_marker
+    assert len(huge_content) > 200_000
+
+    _write_file(project, "huge_module.py", huge_content)
+    _write_file(project, "small.py", "print('ok')\n")
+
+    result = run_project_export(project, out_dir, max_chars=100_000)
+
+    assert "huge_module.py" in result.stats.oversized_files
+    assert result.stats.included_files == 2
+
+    all_exported = "\n".join(p.read_text(encoding="utf-8") for p in result.written_paths)
+    assert tail_marker in all_exported
+    assert "已截断" not in all_exported
+
+
+def test_file_exceeding_byte_limit_is_skipped_safely(tmp_path: Path) -> None:
+    project = tmp_path / "huge_bytes_proj"
+    out_dir = tmp_path / "out"
+
+    _write_file(project, "normal.py", "a = 1\n")
+    _write_file(project, "too_big.txt", "A" * 2048)
+
+    # 将字节上限设为 1024，验证在读取前即被拦截跳过
+    result = run_project_export(project, out_dir, max_file_bytes=1024)
+
+    assert result.stats.included_files == 1
+    assert result.stats.skipped_read_error == 1
+    assert any("体积过大" in issue.reason for issue in result.stats.issues)

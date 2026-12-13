@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 DEFAULT_MAX_CHARS = 100_000
-DEFAULT_MAX_FILE_CHARS = 200_000
+DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 BINARY_PROBE_BYTES = 8192
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
@@ -248,7 +248,9 @@ def scan_project(
             )
         )
 
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=on_walk_error):
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, onerror=on_walk_error
+    ):
         current_dir = Path(dirpath).resolve()
 
         kept_dirs: list[str] = []
@@ -303,7 +305,8 @@ def scan_project(
 def read_text_file(
     path: str | Path,
     *,
-    max_file_chars: int = DEFAULT_MAX_FILE_CHARS,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_file_chars: int | None = None,
     probe_bytes: int = BINARY_PROBE_BYTES,
 ) -> tuple[str | None, str | None, str | None]:
     """安全读取文本文件。
@@ -313,6 +316,20 @@ def read_text_file(
     - 跳过时 `content` 为 `None`，`skip_kind` 为 `"binary"` 或 `"read_error"`。
     """
     target = Path(path)
+    try:
+        file_size = target.stat().st_size
+    except OSError as exc:
+        return None, "read_error", f"无法获取文件大小：{exc}"
+
+    if max_file_bytes > 0 and file_size > max_file_bytes:
+        size_mb = file_size / (1024 * 1024)
+        limit_mb = max_file_bytes / (1024 * 1024)
+        return (
+            None,
+            "read_error",
+            f"单文件体积过大（{size_mb:.2f} MB > 上限 {limit_mb:.2f} MB），已跳过",
+        )
+
     try:
         raw = target.read_bytes()
     except OSError as exc:
@@ -347,8 +364,10 @@ def read_text_file(
 
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
-    if max_file_chars > 0 and len(text) > max_file_chars:
-        text = text[:max_file_chars] + "\n\n... [文件内容超过单文件读取上限，已截断] ..."
+    if max_file_chars is not None and max_file_chars > 0 and len(text) > max_file_chars:
+        text = (
+            text[:max_file_chars] + "\n\n... [文件内容超过单文件读取上限，已截断] ..."
+        )
 
     return text, None, None
 
@@ -479,7 +498,9 @@ def generate_markdown_volumes(
     groups: list[list[tuple[str, str, bool]]] = []
     current_group: list[tuple[str, str, bool]] = []
 
-    def _estimate_chars(group: list[tuple[str, str, bool]], vol_idx: int, total_vols: int) -> int:
+    def _estimate_chars(
+        group: list[tuple[str, str, bool]], vol_idx: int, total_vols: int
+    ) -> int:
         header = _build_volume_header(
             project_name=project_name,
             volume_index=vol_idx,
@@ -501,7 +522,9 @@ def generate_markdown_volumes(
             # 用当前暂定总卷数估算是否超限
             tentative_total = len(groups) + 1
             tentative_idx = len(groups) + 1
-            projected = _estimate_chars(current_group, tentative_idx, tentative_total) + len(block)
+            projected = _estimate_chars(
+                current_group, tentative_idx, tentative_total
+            ) + len(block)
             if projected > max_chars:
                 groups.append(current_group)
                 current_group = [(rel_path, block, is_oversized)]
@@ -552,7 +575,8 @@ def run_project_export(
     output_dir: str | Path,
     *,
     max_chars: int = DEFAULT_MAX_CHARS,
-    max_file_chars: int = DEFAULT_MAX_FILE_CHARS,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_file_chars: int | None = None,
     ignore_dirs: Iterable[str] | None = None,
     ignore_files: Iterable[str] | None = None,
     ignore_exts: Iterable[str] | None = None,
@@ -587,6 +611,7 @@ def run_project_export(
             on_progress(f"正在读取：{entry.rel_path}")
         content, skip_kind, skip_reason = read_text_file(
             entry.abs_path,
+            max_file_bytes=max_file_bytes,
             max_file_chars=max_file_chars,
         )
         if content is None:

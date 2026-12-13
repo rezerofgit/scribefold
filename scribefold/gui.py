@@ -209,7 +209,9 @@ class ScribefoldApp:
 
         project_path = Path(project_str)
         if not project_path.exists() or not project_path.is_dir():
-            messagebox.showerror("参数错误", f"项目目录不存在或不是有效目录：\n{project_path}")
+            messagebox.showerror(
+                "参数错误", f"项目目录不存在或不是有效目录：\n{project_path}"
+            )
             return
 
         if not output_str:
@@ -324,6 +326,11 @@ class ScribefoldApp:
                 f"提示：以下单文件超过单卷字符上限，已完整保留在独立卷中："
                 f"{', '.join(stats.oversized_files)}"
             )
+        if stats.issues:
+            self._append_log("以下文件已跳过或存在异常：")
+            for issue in stats.issues:
+                self._append_log(f"  - [{issue.kind}] {issue.rel_path}：{issue.reason}")
+
         self._append_log(f"输出目录：{self._last_output_dir}")
         for path in result.written_paths:
             self._append_log(f"  - {path.name}")
@@ -345,6 +352,7 @@ class ScribefoldApp:
 def run_gui() -> None:
     try:
         from ctypes import windll
+
         windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
