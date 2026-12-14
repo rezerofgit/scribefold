@@ -1,9 +1,10 @@
-"""Scribefold v0.1 核心处理逻辑单元测试。"""
+"""Scribefold 核心处理逻辑单元测试（截至 v0.4）。"""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import stat
 import sys
 import threading
 
@@ -11,6 +12,7 @@ import pytest
 
 from scribefold.core import (
     DEFAULT_IGNORE_DIRS,
+    ScanLimitExceededError,
     TaskCancelledError,
     build_directory_tree,
     export_scanned_files,
@@ -281,3 +283,102 @@ def test_cancel_export_cleans_temp_files_and_preserves_existing(tmp_path: Path) 
     assert existing_file.read_text(encoding="utf-8") == "do not delete"
     assert not any(p.name.startswith(".scribefold_tmp_") for p in out_dir.iterdir())
     assert not (out_dir / "cancel_proj_context.md").exists()
+
+def test_export_scanned_files_blocks_sensitive_without_explicit_allow(tmp_path: Path) -> None:
+    project = tmp_path / "sec_guard_proj"
+    out_dir = tmp_path / "out"
+
+    _write_file(project, "app.py", "print(1)\n")
+    _write_file(project, ".env", "SECRET=xyz\n")
+
+    scan = scan_project(project)
+
+    with pytest.raises(ValueError, match="未授权导出敏感文件"):
+        export_scanned_files(scan, scan.files, out_dir)
+
+    result = export_scanned_files(scan, scan.files, out_dir, allow_sensitive=True)
+    assert result.stats.included_files == 2
+    assert "SECRET=xyz" in result.written_paths[0].read_text(encoding="utf-8")
+
+
+def test_temp_file_cleaned_up_when_write_fails_midway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "write_fail_proj"
+    out_dir = tmp_path / "out"
+
+    _write_file(project, "a.py", "a = 1\n")
+    scan = scan_project(project)
+
+    original_write_text = Path.write_text
+
+    def failing_write_text(self: Path, data: str, *args: object, **kwargs: object) -> int:
+        if self.name.startswith(".scribefold_tmp_"):
+            original_write_text(self, "partial", *args, **kwargs)
+            raise OSError("disk full")
+        return original_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    with pytest.raises(OSError, match="disk full"):
+        export_scanned_files(scan, scan.files, out_dir)
+
+    assert not any(p.name.startswith(".scribefold_tmp_") for p in out_dir.iterdir())
+
+def test_system_forced_ignore_dirs_enforced_even_when_ignore_cleared(tmp_path: Path) -> None:
+    project = tmp_path / "sys_dir_proj"
+    _write_file(project, "app.py", "print(1)\n")
+    _write_file(project, "$RECYCLE.BIN/deleted.txt", "trash\n")
+    _write_file(project, "System Volume Information/meta.dat", "sys\n")
+
+    # 模拟用户清空所有忽略目录
+    scan = scan_project(project, ignore_dirs=set())
+    rels = [f.rel_path for f in scan.files]
+
+    assert rels == ["app.py"]
+    assert scan.ignored_count >= 2
+
+
+def test_special_non_regular_files_are_skipped_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "sock_proj"
+    _write_file(project, "ok.py", "a = 1\n")
+    _write_file(project, "mysql.sock", "")
+
+    original_lstat = Path.lstat
+
+    class FakeSocketStat:
+        st_mode = stat.S_IFSOCK | 0o600
+        st_size = 0
+
+    def fake_lstat(self: Path) -> object:
+        if self.name == "mysql.sock":
+            return FakeSocketStat()
+        return original_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+    scan = scan_project(project)
+    assert [f.rel_path for f in scan.files] == ["ok.py"]
+    assert scan.ignored_count >= 1
+    assert scan.issues == []
+
+
+def test_scan_limit_raises_with_partial_result(tmp_path: Path) -> None:
+    project = tmp_path / "many_files_proj"
+    for i in range(10):
+        _write_file(project, f"file_{i:02d}.py", f"x = {i}\n")
+
+    progress_calls: list[tuple[int, int]] = []
+    with pytest.raises(ScanLimitExceededError) as exc_info:
+        scan_project(
+            project,
+            max_files=5,
+            on_progress=lambda f, ig: progress_calls.append((f, ig)),
+        )
+
+    err = exc_info.value
+    assert err.limit == 5
+    assert len(err.partial_result.files) == 5
+    assert len(progress_calls) >= 1

@@ -1,4 +1,4 @@
-"""Scribefold（折简）核心处理逻辑（仅使用 Python 标准库）。"""
+"""Scribefold（折简）v0.1 核心处理逻辑（仅使用 Python 标准库）。"""
 
 from __future__ import annotations
 
@@ -7,12 +7,15 @@ from datetime import datetime
 import fnmatch
 import os
 from pathlib import Path
+import stat
 import threading
+import time
 from typing import Callable, Iterable, Sequence
 
 DEFAULT_MAX_CHARS = 100_000
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB，防超大文本文件导致内存暴涨
 BINARY_PROBE_BYTES = 8192
+DEFAULT_MAX_SCAN_FILES = 50_000
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
     {
@@ -27,6 +30,16 @@ DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
         "dist",
         "venv",
         ".venv",
+    }
+)
+
+# 系统强制排除目录：始终生效，不可通过 GUI 清空忽略规则关闭（大小写不敏感匹配）
+SYSTEM_FORCED_IGNORE_DIRS: frozenset[str] = frozenset(
+    {
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "Config.Msi",
+        "Recovery",
     }
 )
 
@@ -139,6 +152,15 @@ LANG_MAP: dict[str, str] = {
 
 class TaskCancelledError(Exception):
     """任务被用户主动取消时抛出的异常。"""
+
+
+class ScanLimitExceededError(Exception):
+    """候选文件数量达到安全上限时抛出，附带已扫描的部分结果。"""
+
+    def __init__(self, limit: int, partial_result: ScanResult) -> None:
+        super().__init__(f"扫描候选文件数已达到安全上限（{limit:,} 个）")
+        self.limit = limit
+        self.partial_result = partial_result
 
 
 @dataclass(frozen=True)
@@ -264,13 +286,16 @@ def scan_project(
     ignore_patterns: Sequence[str] = DEFAULT_IGNORE_PATTERNS,
     sensitive_patterns: Sequence[str] = DEFAULT_SENSITIVE_PATTERNS,
     exclude_paths: Iterable[str | Path] = (),
+    max_files: int = DEFAULT_MAX_SCAN_FILES,
+    on_progress: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> ScanResult:
-    """递归扫描项目目录，保留层级顺序并标记敏感文件。"""
+    """递归扫描项目目录，强制拦截系统保护目录与非普通文件，并支持安全上限与计数回调。"""
     root = Path(root_dir).resolve()
     if not root.exists() or not root.is_dir():
         raise NotADirectoryError(f"项目目录不存在或不是有效目录：{root}")
 
+    forced_dirs_lower = {d.lower() for d in SYSTEM_FORCED_IGNORE_DIRS}
     dir_set = set(DEFAULT_IGNORE_DIRS if ignore_dirs is None else ignore_dirs)
     file_set = set(DEFAULT_IGNORE_FILES if ignore_files is None else ignore_files)
     ext_set = {
@@ -280,6 +305,19 @@ def scan_project(
     excluded_resolved = {Path(p).resolve() for p in exclude_paths}
 
     result = ScanResult(project_name=root.name or "project", root_path=root)
+    last_report_time = time.monotonic()
+    last_report_count = 0
+
+    def _emit_progress(force: bool = False) -> None:
+        nonlocal last_report_time, last_report_count
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        found = len(result.files)
+        if force or (found - last_report_count >= 200) or (now - last_report_time >= 0.2):
+            on_progress(found, result.ignored_count)
+            last_report_time = now
+            last_report_count = found
 
     def on_walk_error(err: OSError) -> None:
         target = Path(err.filename).resolve() if err.filename else root
@@ -295,14 +333,20 @@ def scan_project(
             )
         )
 
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=on_walk_error):
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, onerror=on_walk_error, followlinks=False
+    ):
         _check_cancelled(cancel_event)
         current_dir = Path(dirpath).resolve()
 
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             child_dir = current_dir / d
-            if d in dir_set or child_dir.resolve() in excluded_resolved:
+            if (
+                d.lower() in forced_dirs_lower
+                or d in dir_set
+                or child_dir.resolve() in excluded_resolved
+            ):
                 result.ignored_count += 1
                 continue
             kept_dirs.append(d)
@@ -311,18 +355,10 @@ def scan_project(
         for fn in sorted(filenames):
             _check_cancelled(cancel_event)
             full_path = current_dir / fn
-            resolved_file = full_path.resolve()
-            if resolved_file in excluded_resolved:
-                result.ignored_count += 1
-                continue
 
-            ext = full_path.suffix
-            if _is_ignored_file(fn, ext, file_set, ext_set, ignore_patterns):
-                result.ignored_count += 1
-                continue
-
+            # 使用 lstat() 拦截符号链接与非普通文件（如 Socket、FIFO、设备文件）
             try:
-                stat = full_path.stat()
+                st = full_path.lstat()
             except OSError as exc:
                 rel = full_path.relative_to(root).as_posix()
                 result.issues.append(
@@ -333,6 +369,25 @@ def scan_project(
                     )
                 )
                 continue
+
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                result.ignored_count += 1
+                continue
+
+            resolved_file = full_path.resolve()
+            if resolved_file in excluded_resolved:
+                result.ignored_count += 1
+                continue
+
+            ext = full_path.suffix
+            if _is_ignored_file(fn, ext, file_set, ext_set, ignore_patterns):
+                result.ignored_count += 1
+                continue
+
+            if max_files > 0 and len(result.files) >= max_files:
+                _emit_progress(force=True)
+                result.files.sort(key=lambda item: item.rel_path)
+                raise ScanLimitExceededError(max_files, result)
 
             rel_path = full_path.relative_to(root).as_posix()
             lang = detect_language(rel_path)
@@ -345,12 +400,14 @@ def scan_project(
                     abs_path=full_path,
                     name=fn,
                     ext=ext,
-                    size=stat.st_size,
+                    size=st.st_size,
                     file_type=file_type,
                     is_sensitive=sensitive,
                 )
             )
+            _emit_progress()
 
+    _emit_progress(force=True)
     result.files.sort(key=lambda item: item.rel_path)
     return result
 
@@ -617,15 +674,23 @@ def export_scanned_files(
     max_chars: int = DEFAULT_MAX_CHARS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_file_chars: int | None = None,
+    allow_sensitive: bool = False,
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> GenerateResult:
-    """基于已确认的扫描清单执行读取、分卷与原子落盘写入。
+    """基于已确认的扫描清单执行读取、分卷与临时文件替换写入。
 
     若中途取消或发生异常，自动清理未完成的临时文件，不残留残缺结果，
     也不删除输出目录中已有的其他文件。
     """
     _check_cancelled(cancel_event)
+
+    if not allow_sensitive:
+        blocked = [entry.rel_path for entry in selected_files if entry.is_sensitive]
+        if blocked:
+            raise ValueError(
+                f"未授权导出敏感文件（需显式传入 allow_sensitive=True）：{', '.join(blocked)}"
+            )
 
     out_path = Path(output_dir).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
@@ -683,28 +748,34 @@ def export_scanned_files(
     stats.oversized_files = oversized
 
     temp_pairs: list[tuple[Path, Path, int]] = []
+    written_paths: list[Path] = []
     try:
         for vol in volumes:
             _check_cancelled(cancel_event)
             final_file = out_path / vol.filename
             temp_file = out_path / f".scribefold_tmp_{vol.filename}"
-            temp_file.write_text(vol.content, encoding="utf-8")
+            # 先登记再写入，避免 write_text() 中途异常导致临时文件残留
             temp_pairs.append((temp_file, final_file, vol.char_count))
+            temp_file.write_text(vol.content, encoding="utf-8")
 
         _check_cancelled(cancel_event)
-        written_paths: list[Path] = []
         for temp_file, final_file, char_count in temp_pairs:
             temp_file.replace(final_file)
             written_paths.append(final_file)
             if on_progress:
                 on_progress(f"已写入：{final_file.name}（{char_count} 字符）")
-    except BaseException:
+    except BaseException as exc:
         for temp_file, _, _ in temp_pairs:
             try:
                 if temp_file.exists():
                     temp_file.unlink()
             except OSError:
                 pass
+        if written_paths and not isinstance(exc, TaskCancelledError):
+            written_names = ", ".join(p.name for p in written_paths)
+            raise OSError(
+                f"多卷替换中途失败（已写入：{written_names}），请检查输出目录后重新导出：{exc}"
+            ) from exc
         raise
 
     return GenerateResult(
@@ -759,6 +830,7 @@ def run_project_export(
         max_chars=max_chars,
         max_file_bytes=max_file_bytes,
         max_file_chars=max_file_chars,
+        allow_sensitive=include_sensitive,
         on_progress=on_progress,
         cancel_event=cancel_event,
     )

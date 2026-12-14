@@ -1,18 +1,23 @@
 """Scribefold（折简）核心包。"""
 
+__version__ = "0.4.0"
+
 from .core import (
     DEFAULT_IGNORE_DIRS,
     DEFAULT_IGNORE_EXTS,
     DEFAULT_IGNORE_FILES,
     DEFAULT_MAX_CHARS,
     DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_SCAN_FILES,
     DEFAULT_SENSITIVE_PATTERNS,
     LANG_MAP,
+    SYSTEM_FORCED_IGNORE_DIRS,
     FileEntry,
     GenerateResult,
     GenerateStats,
     MarkdownVolume,
     ScanIssue,
+    ScanLimitExceededError,
     ScanResult,
     TaskCancelledError,
     build_directory_tree,
@@ -27,18 +32,22 @@ from .core import (
 )
 
 __all__ = [
+    "__version__",
     "DEFAULT_IGNORE_DIRS",
     "DEFAULT_IGNORE_EXTS",
     "DEFAULT_IGNORE_FILES",
     "DEFAULT_MAX_CHARS",
     "DEFAULT_MAX_FILE_BYTES",
+    "DEFAULT_MAX_SCAN_FILES",
     "DEFAULT_SENSITIVE_PATTERNS",
     "LANG_MAP",
+    "SYSTEM_FORCED_IGNORE_DIRS",
     "FileEntry",
     "GenerateResult",
     "GenerateStats",
     "MarkdownVolume",
     "ScanIssue",
+    "ScanLimitExceededError",
     "ScanResult",
     "TaskCancelledError",
     "build_directory_tree",

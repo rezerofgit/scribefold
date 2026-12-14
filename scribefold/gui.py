@@ -1,4 +1,4 @@
-"""Scribefold (折简) v0.3 desktop GUI with preview, sensitive guard, and cancel."""
+"""Scribefold (折简) v0.4 desktop GUI with scan guard, filters, and preview."""
 
 from __future__ import annotations
 
@@ -8,19 +8,25 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from .core import (
     DEFAULT_IGNORE_DIRS,
     DEFAULT_MAX_CHARS,
+    DEFAULT_MAX_SCAN_FILES,
     FileEntry,
     GenerateResult,
+    ScanLimitExceededError,
     ScanResult,
     TaskCancelledError,
     export_scanned_files,
     scan_project,
 )
+
+MAX_DISPLAY_ROWS = 2_000
+SEARCH_DEBOUNCE_MS = 300
 
 
 def _open_directory(path: Path) -> None:
@@ -42,28 +48,54 @@ def _format_size(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024):.2f} MB"
 
 
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _is_large_scope_dir(path: Path) -> bool:
+    """检测是否为磁盘根目录或用户主目录等过大扫描范围。"""
+    resolved = path.resolve()
+    if resolved.parent == resolved:
+        return True
+    try:
+        if resolved == Path.home().resolve():
+            return True
+    except RuntimeError:
+        pass
+    return False
+
+
 class ScribefoldApp:
-    """Single-window GUI for Scribefold v0.3."""
+    """Single-window GUI for Scribefold v0.4."""
 
     def __init__(self, root: tk.Tk, *, dnd_enabled: bool = False) -> None:
         self.root = root
         self._dnd_enabled = dnd_enabled
-        self.root.title("Scribefold · 折简 — 本地代码整理工具")
-        self.root.geometry("920x700")
-        self.root.minsize(780, 600)
+        self.root.title("Scribefold · 折简 — 把分散的资料，整理成 AI 能读懂的上下文")
+        self.root.geometry("960x730")
+        self.root.minsize(820, 620)
 
         self._apply_theme()
 
         self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._is_running = False
+        self._is_scanning = False
+        self._scan_start_time = 0.0
+        self._scan_found = 0
+        self._scan_ignored = 0
         self._cancel_event: threading.Event | None = None
         self._last_output_dir: Path | None = None
         self._processed_count = 0
 
-        # Preview state
+        # Preview & filter state
         self._current_scan: ScanResult | None = None
+        self._scan_truncated = False
+        self._selected_paths: set[str] = set()
+        self._filtered_entries: list[FileEntry] = []
         self._entry_by_iid: dict[str, FileEntry] = {}
-        self._selected_iids: set[str] = set()
+        self._search_after_id: str | None = None
 
         self.var_project_dir = tk.StringVar()
         self.var_output_dir = tk.StringVar()
@@ -71,10 +103,19 @@ class ScribefoldApp:
         self.var_ignore_dirs = tk.StringVar(
             value=", ".join(sorted(DEFAULT_IGNORE_DIRS))
         )
-        self.var_status = tk.StringVar(value="等待开始：请选择本地项目目录并点击「扫描预览」")
+        self.var_search = tk.StringVar()
+        self.var_status_filter = tk.StringVar(value="全部文件")
+        self.var_type_filter = tk.StringVar(value="全部类型")
+        self.var_status = tk.StringVar(
+            value="等待开始：请选择本地项目目录并点击「1. 扫描预览」"
+        )
         self.var_preview_summary = tk.StringVar(value="尚未扫描文件")
 
         self._build_ui()
+        self.var_project_dir.trace_add("write", self._on_scan_inputs_changed)
+        self.var_ignore_dirs.trace_add("write", self._on_scan_inputs_changed)
+        self.var_search.trace_add("write", self._on_search_changed)
+
         if self._dnd_enabled:
             self._bind_drag_and_drop()
 
@@ -90,8 +131,8 @@ class ScribefoldApp:
         container = ttk.Frame(self.root, padding=14)
         container.pack(fill="both", expand=True)
         container.columnconfigure(1, weight=1)
-        container.rowconfigure(6, weight=3)
-        container.rowconfigure(8, weight=2)
+        container.rowconfigure(7, weight=3)
+        container.rowconfigure(9, weight=2)
 
         # Row 0: Project directory
         ttk.Label(container, text="项目目录：").grid(
@@ -176,55 +217,86 @@ class ScribefoldApp:
         )
         self.btn_open_output.pack(side="left", padx=(8, 0))
 
-        ttk.Label(
-            action_frame,
-            text="本地处理，不上传文件",
-        ).pack(side="right")
+        ttk.Label(action_frame, text="本地处理，不上传文件").pack(side="right")
 
-        # Row 5: Preview toolbar
-        preview_bar = ttk.Frame(container)
-        preview_bar.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 2))
-        ttk.Label(preview_bar, textvariable=self.var_preview_summary).pack(side="left")
+        # Row 5: Search & Filter bar
+        filter_frame = ttk.Frame(container)
+        filter_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 4))
+
+        ttk.Label(filter_frame, text="搜索：").pack(side="left")
+        self.entry_search = ttk.Entry(
+            filter_frame, textvariable=self.var_search, width=28, state="disabled"
+        )
+        self.entry_search.pack(side="left", padx=(4, 12))
+
+        ttk.Label(filter_frame, text="状态：").pack(side="left")
+        self.combo_status = ttk.Combobox(
+            filter_frame,
+            textvariable=self.var_status_filter,
+            values=("全部文件", "已选中", "未选中", "敏感文件"),
+            state="disabled",
+            width=11,
+        )
+        self.combo_status.pack(side="left", padx=(4, 12))
+        self.combo_status.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
+
+        ttk.Label(filter_frame, text="类型：").pack(side="left")
+        self.combo_type = ttk.Combobox(
+            filter_frame,
+            textvariable=self.var_type_filter,
+            values=("全部类型",),
+            state="disabled",
+            width=12,
+        )
+        self.combo_type.pack(side="left", padx=(4, 0))
+        self.combo_type.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
 
         self.btn_select_all = ttk.Button(
-            preview_bar,
-            text="全选（不含敏感）",
-            command=self._select_all_safe,
+            filter_frame,
+            text="全选当前（不含敏感）",
+            command=self._select_filtered_safe,
             state="disabled",
         )
         self.btn_select_all.pack(side="right", padx=(6, 0))
 
         self.btn_deselect_all = ttk.Button(
-            preview_bar,
-            text="全不选",
-            command=self._deselect_all,
+            filter_frame,
+            text="全不选当前",
+            command=self._deselect_filtered,
             state="disabled",
         )
         self.btn_deselect_all.pack(side="right")
 
-        # Row 6: Preview Treeview
+        # Row 6: Preview summary bar
+        summary_bar = ttk.Frame(container)
+        summary_bar.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 2))
+        ttk.Label(summary_bar, textvariable=self.var_preview_summary).pack(side="left")
+
+        # Row 7: Preview Treeview
         tree_frame = ttk.Frame(container)
-        tree_frame.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(2, 6))
+        tree_frame.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=(2, 6))
         tree_frame.columnconfigure(0, weight=1)
         tree_frame.rowconfigure(0, weight=1)
 
-        columns = ("include", "rel_path", "name", "size", "file_type", "status")
+        columns = ("index", "include", "rel_path", "name", "size", "file_type", "status")
         self.tree = ttk.Treeview(
             tree_frame, columns=columns, show="headings", selectmode="browse"
         )
-        self.tree.heading("include", text="纳入")
+        self.tree.heading("index", text="序号")
+        self.tree.heading("include", text="选择")
         self.tree.heading("rel_path", text="相对路径")
         self.tree.heading("name", text="文件名")
         self.tree.heading("size", text="大小")
         self.tree.heading("file_type", text="类型")
         self.tree.heading("status", text="状态")
 
+        self.tree.column("index", width=55, anchor="center", stretch=False)
         self.tree.column("include", width=55, anchor="center", stretch=False)
         self.tree.column("rel_path", width=340, anchor="w")
-        self.tree.column("name", width=150, anchor="w")
+        self.tree.column("name", width=155, anchor="w")
         self.tree.column("size", width=85, anchor="e", stretch=False)
         self.tree.column("file_type", width=85, anchor="center", stretch=False)
-        self.tree.column("status", width=110, anchor="center", stretch=False)
+        self.tree.column("status", width=105, anchor="center", stretch=False)
 
         self.tree.tag_configure("sensitive", foreground="#B45309")
         self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
@@ -234,12 +306,12 @@ class ScribefoldApp:
         self.tree.grid(row=0, column=0, sticky="nsew")
         y_scroll.grid(row=0, column=1, sticky="ns")
 
-        # Row 7: Status bar
+        # Row 8: Status bar
         status_frame = ttk.Frame(container)
-        status_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        status_frame.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 4))
         ttk.Label(status_frame, textvariable=self.var_status).pack(side="left")
 
-        # Row 8: Log area
+        # Row 9: Log area
         self.log_text = scrolledtext.ScrolledText(
             container,
             height=9,
@@ -247,7 +319,7 @@ class ScribefoldApp:
             wrap="word",
             font=("Consolas", 9),
         )
-        self.log_text.grid(row=8, column=0, columnspan=3, sticky="nsew")
+        self.log_text.grid(row=9, column=0, columnspan=3, sticky="nsew")
 
     def _bind_drag_and_drop(self) -> None:
         try:
@@ -273,13 +345,25 @@ class ScribefoldApp:
         elif dropped.is_file():
             self._set_project_dir(dropped.parent)
 
+    def _on_scan_inputs_changed(self, *_args: object) -> None:
+        if not self._is_running and self._current_scan is not None:
+            self._clear_preview()
+            self.var_status.set("配置已变更：请重新点击「1. 扫描预览」")
+
+    def _on_search_changed(self, *_args: object) -> None:
+        if self._current_scan is None or self._is_running:
+            return
+        if self._search_after_id is not None:
+            self.root.after_cancel(self._search_after_id)
+        self._search_after_id = self.root.after(SEARCH_DEBOUNCE_MS, self._apply_filters)
+
     def _set_project_dir(self, project_path: Path) -> None:
         self.var_project_dir.set(str(project_path))
         if not self.var_output_dir.get().strip():
             default_out = project_path.parent / f"{project_path.name}_scribefold"
             self.var_output_dir.set(str(default_out))
         self._clear_preview()
-        self.var_status.set("等待开始：请点击「1. 扫描预览」查看将要纳入的文件")
+        self.var_status.set("等待开始：请点击「1. 扫描预览」查看将要打包的文件")
 
     def _pick_project_dir(self) -> None:
         selected = filedialog.askdirectory(title="选择本地项目根目录")
@@ -310,26 +394,114 @@ class ScribefoldApp:
         self.log_text.configure(state="disabled")
 
     def _clear_preview(self) -> None:
+        if self._search_after_id is not None:
+            self.root.after_cancel(self._search_after_id)
+            self._search_after_id = None
         self._current_scan = None
+        self._scan_truncated = False
+        self._selected_paths.clear()
+        self._filtered_entries.clear()
         self._entry_by_iid.clear()
-        self._selected_iids.clear()
         for iid in self.tree.get_children():
             self.tree.delete(iid)
+        self.var_search.set("")
+        self.var_status_filter.set("全部文件")
+        self.var_type_filter.set("全部类型")
+        self.combo_type.configure(values=("全部类型",))
         self.var_preview_summary.set("尚未扫描文件")
+        self._set_filter_controls_enabled(False)
         self.btn_generate.configure(state="disabled")
-        self.btn_select_all.configure(state="disabled")
-        self.btn_deselect_all.configure(state="disabled")
+
+    def _set_filter_controls_enabled(self, enabled: bool) -> None:
+        state_entry = "normal" if enabled else "disabled"
+        state_combo = "readonly" if enabled else "disabled"
+        self.entry_search.configure(state=state_entry)
+        self.combo_status.configure(state=state_combo)
+        self.combo_type.configure(state=state_combo)
+        self.btn_select_all.configure(state=state_entry)
+        self.btn_deselect_all.configure(state=state_entry)
+
+    def _apply_filters(self) -> None:
+        self._search_after_id = None
+        if self._current_scan is None:
+            return
+
+        keyword = self.var_search.get().strip().lower()
+        status_filter = self.var_status_filter.get()
+        type_filter = self.var_type_filter.get()
+
+        filtered: list[FileEntry] = []
+        for entry in self._current_scan.files:
+            if keyword and (
+                keyword not in entry.rel_path.lower()
+                and keyword not in entry.name.lower()
+            ):
+                continue
+            if status_filter == "已选中" and entry.rel_path not in self._selected_paths:
+                continue
+            if status_filter == "未选中" and entry.rel_path in self._selected_paths:
+                continue
+            if status_filter == "敏感文件" and not entry.is_sensitive:
+                continue
+            if type_filter != "全部类型" and entry.file_type != type_filter:
+                continue
+            filtered.append(entry)
+
+        self._filtered_entries = filtered
+        self._render_tree_rows()
+        self._update_preview_summary()
+
+    def _render_tree_rows(self) -> None:
+        self._entry_by_iid.clear()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+
+        display_slice = self._filtered_entries[:MAX_DISPLAY_ROWS]
+        for idx, entry in enumerate(display_slice):
+            iid = f"row_{idx}"
+            self._entry_by_iid[iid] = entry
+            is_checked = entry.rel_path in self._selected_paths
+            check_mark = "☑" if is_checked else "☐"
+            status_text = "⚠ 敏感文件" if entry.is_sensitive else "正常"
+            tags = ("sensitive",) if entry.is_sensitive else ()
+
+            self.tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    idx + 1,
+                    check_mark,
+                    entry.rel_path,
+                    entry.name,
+                    _format_size(entry.size),
+                    entry.file_type,
+                    status_text,
+                ),
+                tags=tags,
+            )
 
     def _update_preview_summary(self) -> None:
         if self._current_scan is None:
             self.var_preview_summary.set("尚未扫描文件")
             return
         total = len(self._current_scan.files)
-        included = len(self._selected_iids)
+        included = len(self._selected_paths)
         sensitive = sum(1 for f in self._current_scan.files if f.is_sensitive)
-        self.var_preview_summary.set(
-            f"共扫描 {total} 个文件 | 预计纳入 {included} 个 | 敏感文件 {sensitive} 个（默认排除）"
-        )
+        matched = len(self._filtered_entries)
+
+        parts = [
+            f"共扫描 {total:,} 个文件",
+            f"已选 {included:,} 个",
+            f"敏感 {sensitive:,} 个",
+            f"当前筛选 {matched:,} 个",
+        ]
+        if matched > MAX_DISPLAY_ROWS:
+            parts.append(f"（表格仅显示前 {MAX_DISPLAY_ROWS:,} 条，请使用搜索缩小范围）")
+        if self._scan_truncated:
+            parts.append("【未完整扫描：已达上限】")
+
+        self.var_preview_summary.set(" | ".join(parts))
         if not self._is_running:
             self.btn_generate.configure(state="normal" if included > 0 else "disabled")
 
@@ -341,39 +513,39 @@ class ScribefoldApp:
             return
         entry = self._entry_by_iid[iid]
 
-        if iid in self._selected_iids:
-            self._selected_iids.remove(iid)
+        if entry.rel_path in self._selected_paths:
+            self._selected_paths.remove(entry.rel_path)
             self.tree.set(iid, "include", "☐")
         else:
             if entry.is_sensitive:
                 confirm = messagebox.askyesno(
                     "敏感文件确认",
                     f"检测到可能包含密钥或敏感信息的文件：\n{entry.rel_path}\n\n"
-                    "默认已排除该文件。确定要手动将其纳入导出吗？",
+                    "默认已排除该文件。确定要手动勾选并导出吗？",
                     icon="warning",
                 )
                 if not confirm:
                     return
-            self._selected_iids.add(iid)
+            self._selected_paths.add(entry.rel_path)
             self.tree.set(iid, "include", "☑")
 
         self._update_preview_summary()
 
-    def _select_all_safe(self) -> None:
+    def _select_filtered_safe(self) -> None:
         if self._is_running or self._current_scan is None:
             return
-        for iid, entry in self._entry_by_iid.items():
+        for entry in self._filtered_entries:
             if not entry.is_sensitive:
-                self._selected_iids.add(iid)
-                self.tree.set(iid, "include", "☑")
+                self._selected_paths.add(entry.rel_path)
+        self._render_tree_rows()
         self._update_preview_summary()
 
-    def _deselect_all(self) -> None:
+    def _deselect_filtered(self) -> None:
         if self._is_running or self._current_scan is None:
             return
-        self._selected_iids.clear()
-        for iid in self._entry_by_iid:
-            self.tree.set(iid, "include", "☐")
+        for entry in self._filtered_entries:
+            self._selected_paths.discard(entry.rel_path)
+        self._render_tree_rows()
         self._update_preview_summary()
 
     def _parse_ignore_dirs(self) -> set[str]:
@@ -386,15 +558,13 @@ class ScribefoldApp:
         self.btn_cancel.configure(state="normal" if running else "disabled")
         if running:
             self.btn_generate.configure(state="disabled")
-            self.btn_select_all.configure(state="disabled")
-            self.btn_deselect_all.configure(state="disabled")
+            self._set_filter_controls_enabled(False)
             self.btn_open_output.configure(state="disabled")
         else:
             has_scan = self._current_scan is not None
-            self.btn_select_all.configure(state="normal" if has_scan else "disabled")
-            self.btn_deselect_all.configure(state="normal" if has_scan else "disabled")
+            self._set_filter_controls_enabled(has_scan)
             self.btn_generate.configure(
-                state="normal" if (has_scan and len(self._selected_iids) > 0) else "disabled"
+                state="normal" if (has_scan and len(self._selected_paths) > 0) else "disabled"
             )
             if self._last_output_dir and self._last_output_dir.exists():
                 self.btn_open_output.configure(state="normal")
@@ -421,6 +591,18 @@ class ScribefoldApp:
             messagebox.showerror("参数错误", f"项目目录不存在或不是有效目录：\n{project_path}")
             return
 
+        if _is_large_scope_dir(project_path):
+            proceed = messagebox.askyesno(
+                "扫描范围较大",
+                f"当前选择的目录范围较大：\n{project_path}\n\n"
+                "该目录可能包含大量文件，扫描时间可能较长。建议选择具体的项目目录，"
+                "而不是整个磁盘或用户主目录。\n\n"
+                "扫描过程不会阻塞界面，你可以随时取消。是否继续扫描？",
+                icon="warning",
+            )
+            if not proceed:
+                return
+
         output_str = self.var_output_dir.get().strip()
         exclude_paths: list[Path] = [Path(output_str)] if output_str else []
         ignore_dirs = self._parse_ignore_dirs()
@@ -428,8 +610,12 @@ class ScribefoldApp:
         self._clear_preview()
         self._clear_log()
         self._cancel_event = threading.Event()
+        self._is_scanning = True
+        self._scan_start_time = time.monotonic()
+        self._scan_found = 0
+        self._scan_ignored = 0
         self._set_running_ui(True)
-        self.var_status.set("正在扫描...")
+        self.var_status.set("正在扫描... 已发现 0 个文件 | 已忽略 0 项 | 已耗时 00:00")
         self._append_log(f"开始扫描项目目录：{project_path}")
 
         worker = threading.Thread(
@@ -447,14 +633,21 @@ class ScribefoldApp:
         exclude_paths: list[Path],
         cancel_event: threading.Event,
     ) -> None:
+        def on_scan_progress(found: int, ignored: int) -> None:
+            self._queue.put(("scan_progress", (found, ignored)))
+
         try:
             scan = scan_project(
                 project_path,
                 ignore_dirs=ignore_dirs,
                 exclude_paths=exclude_paths,
+                max_files=DEFAULT_MAX_SCAN_FILES,
+                on_progress=on_scan_progress,
                 cancel_event=cancel_event,
             )
             self._queue.put(("scan_done", scan))
+        except ScanLimitExceededError as exc:
+            self._queue.put(("scan_limit", exc))
         except TaskCancelledError:
             self._queue.put(("cancelled", "扫描已取消"))
         except Exception as exc:  # noqa: BLE001
@@ -480,15 +673,16 @@ class ScribefoldApp:
 
         selected_entries = [
             entry
-            for iid, entry in self._entry_by_iid.items()
-            if iid in self._selected_iids
+            for entry in self._current_scan.files
+            if entry.rel_path in self._selected_paths
         ]
         if not selected_entries:
-            messagebox.showwarning("未选择文件", "请至少勾选一个要纳入输出的文件。")
+            messagebox.showwarning("未选择文件", "请至少勾选一个要导出的文件。")
             return
 
         output_path = Path(output_str)
         self._processed_count = 0
+        self._is_scanning = False
         self._cancel_event = threading.Event()
         self._set_running_ui(True)
         self.var_status.set("正在读取...")
@@ -522,12 +716,14 @@ class ScribefoldApp:
         def on_progress(msg: str) -> None:
             self._queue.put(("progress", msg))
 
+        has_confirmed_sensitive = any(entry.is_sensitive for entry in selected_entries)
         try:
             result = export_scanned_files(
                 scan,
                 selected_entries,
                 output_path,
                 max_chars=max_chars,
+                allow_sensitive=has_confirmed_sensitive,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
             )
@@ -542,7 +738,12 @@ class ScribefoldApp:
         try:
             while True:
                 kind, payload = self._queue.get_nowait()
-                if kind == "progress":
+                if kind == "scan_progress":
+                    found, ignored = payload  # type: ignore[misc]
+                    self._scan_found = int(found)
+                    self._scan_ignored = int(ignored)
+
+                elif kind == "progress":
                     msg = str(payload)
                     self._append_log(msg)
                     if msg.startswith("正在读取："):
@@ -554,8 +755,15 @@ class ScribefoldApp:
                         self.var_status.set("正在生成...")
 
                 elif kind == "scan_done":
+                    self._is_scanning = False
                     assert isinstance(payload, ScanResult)
-                    self._handle_scan_done(payload)
+                    self._load_scan_result(payload, truncated=False)
+                    return
+
+                elif kind == "scan_limit":
+                    self._is_scanning = False
+                    assert isinstance(payload, ScanLimitExceededError)
+                    self._handle_scan_limit(payload)
                     return
 
                 elif kind == "export_done":
@@ -565,58 +773,79 @@ class ScribefoldApp:
                     return
 
                 elif kind == "cancelled":
+                    self._is_scanning = False
                     self._handle_cancelled(str(payload))
                     return
 
                 elif kind == "error":
+                    self._is_scanning = False
                     self._handle_error(str(payload))
                     return
         except queue.Empty:
             pass
 
         if self._is_running:
+            if self._is_scanning:
+                elapsed = _format_elapsed(time.monotonic() - self._scan_start_time)
+                self.var_status.set(
+                    f"正在扫描... 已发现 {self._scan_found:,} 个文件 | "
+                    f"已忽略 {self._scan_ignored:,} 项 | 已耗时 {elapsed}"
+                )
             self.root.after(100, self._poll_queue)
 
-    def _handle_scan_done(self, scan: ScanResult) -> None:
+    def _load_scan_result(self, scan: ScanResult, *, truncated: bool) -> None:
         self._current_scan = scan
-        for idx, entry in enumerate(scan.files):
-            iid = f"f_{idx}"
-            self._entry_by_iid[iid] = entry
-            if entry.is_sensitive:
-                check_mark = "☐"
-                status_text = "⚠ 敏感文件"
-                tags = ("sensitive",)
-            else:
-                check_mark = "☑"
-                status_text = "正常"
-                tags = ()
-                self._selected_iids.add(iid)
+        self._scan_truncated = truncated
+        self._selected_paths = {
+            entry.rel_path for entry in scan.files if not entry.is_sensitive
+        }
 
-            self.tree.insert(
-                "",
-                "end",
-                iid=iid,
-                values=(
-                    check_mark,
-                    entry.rel_path,
-                    entry.name,
-                    _format_size(entry.size),
-                    entry.file_type,
-                    status_text,
-                ),
-                tags=tags,
-            )
+        types = sorted({entry.file_type for entry in scan.files})
+        self.combo_type.configure(values=("全部类型", *types))
+        self.var_type_filter.set("全部类型")
+        self.var_status_filter.set("全部文件")
+        self.var_search.set("")
 
         self._set_running_ui(False)
-        self._update_preview_summary()
-        self.var_status.set("等待开始：请在上方清单确认文件后点击「2. 开始生成」")
-        self._append_log(
-            f"扫描完成：发现 {len(scan.files)} 个候选文件，忽略 {scan.ignored_count} 项。"
-        )
+        self._apply_filters()
+
+        elapsed = _format_elapsed(time.monotonic() - self._scan_start_time)
+        if truncated:
+            self.var_status.set(
+                f"已暂停（达上限）：仅加载前 {len(scan.files):,} 个文件，耗时 {elapsed}"
+            )
+            self._append_log(
+                f"[已达上限] 仅加载前 {len(scan.files):,} 个候选文件（已忽略 {scan.ignored_count:,} 项，耗时 {elapsed}）。"
+            )
+        else:
+            self.var_status.set(
+                f"扫描完成（耗时 {elapsed}）：请确认清单后点击「2. 开始生成」"
+            )
+            self._append_log(
+                f"扫描完成：发现 {len(scan.files):,} 个候选文件，忽略 {scan.ignored_count:,} 项，耗时 {elapsed}。"
+            )
+
         if scan.issues:
             self._append_log("扫描阶段异常记录：")
-            for issue in scan.issues:
+            for issue in scan.issues[:50]:
                 self._append_log(f"  - [{issue.kind}] {issue.rel_path}：{issue.reason}")
+            if len(scan.issues) > 50:
+                self._append_log(f"  ... 其余 {len(scan.issues) - 50} 条异常已省略")
+
+    def _handle_scan_limit(self, exc: ScanLimitExceededError) -> None:
+        self._set_running_ui(False)
+        self.var_status.set(f"已暂停：候选文件数已达安全上限（{exc.limit:,} 个）")
+        self._append_log(f"[上限暂停] {exc}")
+
+        view_partial = messagebox.askyesno(
+            "已达到扫描安全上限",
+            f"当前目录的候选文件数量已达到安全上限（{exc.limit:,} 个），扫描已暂停。\n\n"
+            "建议缩小选择的目录范围，或在「忽略目录」中添加无关文件夹后重新扫描。\n\n"
+            f"是否仍要查看已扫描到的前 {len(exc.partial_result.files):,} 个文件？",
+            icon="warning",
+        )
+        if view_partial:
+            self._load_scan_result(exc.partial_result, truncated=True)
 
     def _handle_export_done(self, output_path: Path, result: GenerateResult) -> None:
         self._last_output_dir = output_path.resolve()
@@ -624,11 +853,11 @@ class ScribefoldApp:
 
         stats = result.stats
         self.var_status.set(
-            f"已完成：共纳入 {stats.included_files} 个文件，生成 {len(result.volumes)} 卷"
+            f"已完成：共导出 {stats.included_files} 个文件，生成 {len(result.volumes)} 卷"
         )
         self._append_log("-" * 50)
         self._append_log(
-            f"纳入：{stats.included_files} | 跳过二进制：{stats.skipped_binary} | "
+            f"已导出：{stats.included_files} | 跳过二进制：{stats.skipped_binary} | "
             f"读取失败：{stats.skipped_read_error} | 排除敏感文件：{stats.skipped_sensitive}"
         )
         if stats.oversized_files:
@@ -646,7 +875,7 @@ class ScribefoldApp:
 
         messagebox.showinfo(
             "生成完成",
-            f"已成功生成 {len(result.volumes)} 个 Markdown 文件，共整理 {stats.included_files} 个源文件。\n\n"
+            f"已成功生成 {len(result.volumes)} 个 Markdown 文件，共整理 {stats.included_files} 个文件。\n\n"
             f"输出目录：\n{self._last_output_dir}",
         )
 
