@@ -65,6 +65,7 @@ python -m scribefold
 - [架构说明（Architecture）](docs/architecture.md)
 - [开发指南（Development）](docs/development.md)
 - [架构决策记录（ADR）](docs/adr/README.md)
+- [产品路线图（Roadmap）](docs/ROADMAP.md)
 
 ---
 
