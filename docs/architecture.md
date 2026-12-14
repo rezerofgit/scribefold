@@ -1,6 +1,6 @@
 # Scribefold 架构说明
 
-本文档描述 Scribefold（折简）当前 **v0.3** 阶段的真实架构、处理流程与已知限制。尚未实现的规划功能（如多平台构建、CLI、持久化配置等）均明确标注为未实现。
+本文档描述 Scribefold（折简）当前 **v0.4** 阶段的真实架构、处理流程与已知限制。尚未实现的规划功能（如多平台构建、CLI、持久化配置等）均明确标注为未实现。
 
 ---
 
@@ -16,6 +16,7 @@ scribefold/
 │   └── gui.py             # 基于 Tkinter 与 sv-ttk 的桌面 GUI
 ├── tests/
 │   └── test_core.py       # core.py 核心逻辑单元测试（pytest）
+├── main.py                # PyInstaller 打包入口
 ├── LICENSE
 ├── README.md
 └── requirements.txt       # 运行时依赖（当前仅包含 sv-ttk）
@@ -68,15 +69,12 @@ Step 2：确认生成
 
 ## 四、核心机制说明
 
-### 1. 文件扫描与过滤（`scan_project`）
+### 1. 文件扫描与三层过滤（`scan_project`）
 
-- 使用 `os.walk(..., topdown=True, onerror=...)` 遍历目录，通过原地修改 `dirnames` 跳过被忽略目录，避免进入无关子树。
-- 无法访问的目录不会中断扫描，而是记录为 `ScanIssue(kind="dir_error")`。
-- 默认忽略规则集中定义在 `core.py` 中：
-  - **默认忽略目录（`DEFAULT_IGNORE_DIRS`）**：`.git`、`.idea`、`.vscode`、`__pycache__`、`.pytest_cache`、`node_modules`、`target`、`build`、`dist`、`venv`、`.venv`。
-  - **默认忽略文件与模式**：`.DS_Store`、`Thumbs.db`，以及 `*.min.js`、`*.min.css`、`*.lock`、`*.log`。
-  - **默认忽略扩展名（`DEFAULT_IGNORE_EXTS`）**：常见图片、音视频、字体、压缩包、编译产物与二进制数据库后缀。
-- **自包含防护**：`run_project_export()` 会将解析后的 `output_dir` 传入 `exclude_paths`，防止输出目录位于项目目录内时发生重复扫描。
+- 使用 `os.walk(..., topdown=True, onerror=..., followlinks=False)` 遍历目录，避免跟随目录符号链接造成循环。
+- **系统强制排除（不可关闭）**：`SYSTEM_FORCED_IGNORE_DIRS`（`$RECYCLE.BIN`、`System Volume Information`、`Config.Msi`、`Recovery`，大小写不敏感）始终生效；对文件使用 `lstat()` 检查，跳过符号链接及非普通文件（如 Socket、FIFO、设备文件）。
+- **默认忽略与用户自定义**：`DEFAULT_IGNORE_DIRS`（用户可在 GUI 调整）、`DEFAULT_IGNORE_FILES`、`DEFAULT_IGNORE_PATTERNS`、`DEFAULT_IGNORE_EXTS`，并自动排除输出目录自身。
+- **安全上限与进度回调**：默认候选文件上限 `DEFAULT_MAX_SCAN_FILES = 50_000`，触发时抛出 `ScanLimitExceededError` 并携带已扫描的部分结果，由 GUI 弹窗提示并允许用户选择查看前 N 项；扫描中按计数/时间节流回调 `(found, ignored)` 整数，不传递格式化字符串。
 
 ### 2. 二进制检测与文本编码（`read_text_file`）
 
@@ -107,6 +105,7 @@ Step 2：确认生成
 
 - `core.py` 内置 `DEFAULT_SENSITIVE_PATTERNS`（`.env`、`.env.*`、`*.pem`、`*.key`、`*secret*`、`*credentials*`），扫描阶段基于文件名和相对路径做大小写不敏感匹配并标记 `is_sensitive=True`。
 - GUI 预览清单中将敏感文件标为 `⚠ 敏感文件` 且默认不勾选；用户手动勾选时弹出二次确认窗口。
+- **核心层强制授权**：`export_scanned_files()` 要求显式传入 `allow_sensitive=True` 才允许导出敏感文件，否则抛出 `ValueError`；GUI 层根据用户确认结果自动透传该参数。
 - 该机制属于基础文件名规则防护，不扫描文件内容，不宣称可识别所有密钥或敏感信息。
 
 ### 6. 任务取消与临时文件替换（`TaskCancelledError`）
@@ -117,12 +116,10 @@ Step 2：确认生成
 
 ---
 
-## 五、当前架构限制（v0.3）
+## 五、当前架构限制（v0.4）
 
-1. **多卷替换非事务级原子性**：`export_scanned_files()` 通过 `temp_file.replace(final_file)` 逐卷替换，仅保证单个文件替换的原子性；若多卷替换中途失败，输出目录可能出现新旧分卷混杂。
-2. **临时文件写入中断残留风险**：当前先执行 `write_text()` 再将临时文件加入待清理列表，若写入中途发生异常，该临时文件可能残留（计划于 v0.4 修复）。
-3. **核心导出接口未强制敏感文件授权**：敏感文件二次确认目前位于 GUI 层，直接调用 `export_scanned_files()` 传入敏感文件条目时不会在核心层拦截（计划于 v0.4 补充显式授权参数）。
-4. **手动编辑路径可能导致预览过期**：扫描完成后若用户直接在输入框修改项目路径或忽略目录（而非通过浏览按钮），旧预览清单不会自动清空（计划于 v0.4 修复）。
-5. **重复导出旧分卷残留**：多次导出到同一目录且本次分卷数少于上次时，不会自动清理历史多余分卷。
-6. **大文件体积检查存在极小竞态窗口**：`read_text_file()` 先 `stat()` 再 `read_bytes()`，极端情况下文件在检查后瞬间变大可能突破上限；后续可在 v1.0 改为有界读取。
-7. **无持久化配置、CLI 与 GUI 自动化测试**：配置文件、多语言、CLI 模式留待 v1.0+；当前自动化测试仅覆盖 `core.py`。
+1. **多卷替换非事务级原子性**：`export_scanned_files()` 通过 `temp_file.replace(final_file)` 逐卷替换；若多卷替换中途失败，已增加明确报错提示已写入的卷名，但不会自动回滚已替换完成的卷。
+2. **重复导出旧分卷残留**：多次导出到同一目录且本次分卷数少于上次时，不会自动清理历史多余分卷。
+3. **大文件体积检查存在极小竞态窗口**：`read_text_file()` 先 `stat()` 再 `read_bytes()`，极端情况下文件在检查后瞬间变大可能突破上限；后续可在 v1.0 改为有界读取。
+4. **表格显示行数上限**：为防止 Tkinter `Treeview` 渲染数万行导致主线程卡顿，单次最多渲染前 `2,000` 条筛选结果，超出时提示用户使用搜索或类型筛选缩小范围。
+5. **无持久化配置、CLI 与 GUI 自动化测试**：配置文件、多语言、CLI 模式留待 v1.0+；当前自动化测试仅覆盖 `core.py`。

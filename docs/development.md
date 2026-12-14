@@ -13,6 +13,7 @@
   - GUI 主题依赖 `sv-ttk>=2.6.0`（见 `requirements.txt`；若未安装，GUI 会自动回退到 Tkinter 默认主题）。
   - 文件夹拖拽为可选增强，若安装 `tkinterdnd2` 则自动启用，未安装不影响核心功能。
   - 单元测试依赖 `pytest`。
+  - EXE 打包依赖 `pyinstaller`（仅开发者打包时需要）。
 
 ---
 
@@ -58,7 +59,7 @@ python -m scribefold
 python -m pytest -v
 ```
 
-当前 `tests/test_core.py`（共 11 项用例）覆盖以下核心场景：
+当前 `tests/test_core.py`（共 16 项用例）覆盖以下核心场景：
 
 - 多层嵌套目录、空目录及默认忽略目录/文件模式过滤
 - 中文与空格路径、UTF-8 / UTF-8 BOM 读取、二进制文件跳过及 `\r\n` 换行符归一化
@@ -68,6 +69,8 @@ python -m pytest -v
 - 超过单文件字节上限时的安全跳过
 - 敏感文件默认识别与排除、基于扫描清单的手动勾选导出
 - 任务取消时清理临时文件且保留输出目录已有文件
+- 系统强制排除目录生效、非普通文件（Socket）安全跳过、达到扫描上限抛出带部分结果的异常
+- 核心导出接口未授权拦截敏感文件、临时文件写入中途失败时的清理
 
 ---
 
@@ -93,7 +96,36 @@ python -m pytest -v
 
 ---
 
-## 五、打包方式说明
+## 五、打包方式说明（Windows）
 
-- **当前状态（v0.3）**：项目目前通过 Python 源码直接运行（`python -m scribefold`），仓库中**尚未包含** PyInstaller 打包脚本、`.spec` 配置文件或可执行程序图标。
-- **计划方案（v0.4 MVP）**：计划使用 PyInstaller 构建 Windows 免安装可执行文件（先验证 `--onedir` 目录模式，再评估 `--onefile` 单文件模式与杀毒软件兼容性，并在无 Python 环境的 Windows 机器上完成验证）。在相关配置落地前，不提供预构建 EXE 打包命令。
+项目根目录已提供 `main.py` 作为 PyInstaller 启动入口（解决包内相对导入问题）。打包前需安装 PyInstaller：
+
+```powershell
+pip install pyinstaller
+```
+
+### 1. 构建目录版（`--onedir`，推荐先用于本地验证）
+
+```powershell
+pyinstaller --noconfirm --clean --windowed --onedir --name "Scribefold" --collect-data sv_ttk main.py
+```
+
+### 2. 构建单文件版（`--onefile`，用于 Release 分发）
+
+```powershell
+pyinstaller --noconfirm --clean --windowed --onefile --name "Scribefold-v0.4.0-win64" --collect-data sv_ttk main.py
+```
+
+> 若环境中安装了 `tkinterdnd2` 并希望打包进 EXE，可额外追加 `--collect-all tkinterdnd2`；若有图标文件，追加 `--icon=assets/icon.ico`。
+
+### 3. 生成 SHA256 校验值
+
+```powershell
+Get-FileHash .\dist\Scribefold-v0.4.0-win64.exe -Algorithm SHA256 | Format-List
+```
+
+### 4. 分发建议
+
+- **目录版**：将 `dist\Scribefold\` 整个文件夹压缩为 `Scribefold-win64.zip` 分发，用户解压后双击 `Scribefold.exe`。
+- **单文件版**：直接分发 `Scribefold-v0.4.0-win64.exe`，适合只想要单个文件的用户。
+- **杀毒误报**：PyInstaller 打包的 `.exe` 可能被杀毒软件误报（尤其 `--onefile` 模式），属于已知现象。源码开源可审计，Release 页面提供 SHA256 校验值供用户自行验证。

@@ -21,3 +21,4 @@
 | [002](002-local-first-and-markdown-output.md) | 坚持纯本地处理并以 Markdown 为核心输出格式 | Accepted |
 | [003](003-char-based-splitting-and-byte-size-guard.md) | 采用字符数分卷与前置字节上限保护，避免静默截断源码 | Accepted |
 | [004](004-two-step-preview-and-temp-file-writes.md) | 采用两步式扫描预览与临时文件替换机制 | Accepted |
+| [005](005-scan-safety-boundaries.md) | 建立三层扫描排除规则与候选文件数量安全上限 | Accepted |
