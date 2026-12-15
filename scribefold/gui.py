@@ -11,11 +11,11 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+import webbrowser
 
-from .config import AppConfig, load_config, save_config
+from . import __version__
+from .config import load_config, save_config
 from .core import (
-    DEFAULT_IGNORE_DIRS,
-    DEFAULT_MAX_CHARS,
     DEFAULT_MAX_SCAN_FILES,
     FileEntry,
     GenerateResult,
@@ -24,6 +24,14 @@ from .core import (
     TaskCancelledError,
     export_scanned_files,
     scan_project,
+)
+from .dialogs import show_about_dialog, show_help_dialog, show_onboarding_dialog
+from .updater import (
+    ISSUES_URL,
+    RELEASES_URL,
+    REPO_URL,
+    UpdateCheckResult,
+    check_for_updates,
 )
 
 MAX_DISPLAY_ROWS = 2_000
@@ -69,7 +77,7 @@ def _is_large_scope_dir(path: Path) -> bool:
 
 
 class ScribefoldApp:
-    """Single-window GUI for Scribefold v0.4."""
+    """Scribefold 桌面端主窗口。"""
 
     def __init__(self, root: tk.Tk, *, dnd_enabled: bool = False) -> None:
         self.root = root
@@ -116,6 +124,10 @@ class ScribefoldApp:
         self.var_preview_summary = tk.StringVar(value="尚未扫描文件")
 
         self._build_ui()
+
+        self._build_menu()
+        if not self._config.onboarding_shown:
+            self.root.after(200, self._show_first_time_onboarding)
 
         # [v0.5] 窗口关闭时保存配置；配置损坏提示
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -673,6 +685,73 @@ class ScribefoldApp:
     def _on_close(self) -> None:
         self._save_current_config()
         self.root.destroy()
+
+    def _build_menu(self) -> None:
+        menubar = tk.Menu(self.root)
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(
+            label="快速上手与示例",
+            command=lambda: show_onboarding_dialog(self.root, first_time=False),
+        )
+        help_menu.add_command(
+            label="支持格式与常见问题",
+            command=lambda: show_help_dialog(self.root),
+        )
+        help_menu.add_separator()
+        help_menu.add_command(
+            label="检查更新...", command=self._start_update_check
+        )
+        help_menu.add_separator()
+        help_menu.add_command(
+            label="项目主页（GitHub）", command=lambda: webbrowser.open(REPO_URL)
+        )
+        help_menu.add_command(
+            label="Releases 下载页", command=lambda: webbrowser.open(RELEASES_URL)
+        )
+        help_menu.add_command(
+            label="问题反馈（Issues）", command=lambda: webbrowser.open(ISSUES_URL)
+        )
+        help_menu.add_separator()
+        help_menu.add_command(
+            label="关于 Scribefold",
+            command=lambda: show_about_dialog(self.root, __version__),
+        )
+        menubar.add_cascade(label="帮助", menu=help_menu)
+        self.root.config(menu=menubar)
+
+    def _show_first_time_onboarding(self) -> None:
+        dont_show_again = show_onboarding_dialog(self.root, first_time=True)
+        self._config.onboarding_shown = dont_show_again
+        self._save_current_config()
+
+    def _start_update_check(self) -> None:
+        self.var_status.set("正在检查更新...")
+
+        def worker() -> None:
+            res = check_for_updates(__version__)
+            self.root.after(0, lambda: self._handle_update_result(res))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_update_result(self, res: UpdateCheckResult) -> None:
+        if not res.ok:
+            self.var_status.set("检查更新失败（不影响本地使用）")
+            messagebox.showwarning("检查更新", res.error)
+            return
+        if res.has_update:
+            self.var_status.set(f"发现新版本：v{res.latest_version}")
+            open_page = messagebox.askyesno(
+                "发现新版本",
+                f"当前版本：v{__version__}\n最新版本：v{res.latest_version}\n\n"
+                "是否打开 GitHub Releases 页面查看并下载？",
+            )
+            if open_page:
+                webbrowser.open(res.release_url)
+        else:
+            self.var_status.set(f"当前已是最新版本（v{__version__}）")
+            messagebox.showinfo(
+                "检查更新", f"当前已是最新版本（v{__version__}）。"
+            )
 
     def _set_running_ui(self, running: bool) -> None:
         self._is_running = running
