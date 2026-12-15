@@ -1,4 +1,4 @@
-"""Scribefold (折简) v0.4 desktop GUI with scan guard, filters, and preview."""
+"""Scribefold (折简) 桌面端 GUI。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from .config import AppConfig, load_config, save_config
 from .core import (
     DEFAULT_IGNORE_DIRS,
     DEFAULT_MAX_CHARS,
@@ -97,11 +98,14 @@ class ScribefoldApp:
         self._entry_by_iid: dict[str, FileEntry] = {}
         self._search_after_id: str | None = None
 
-        self.var_project_dir = tk.StringVar()
-        self.var_output_dir = tk.StringVar()
-        self.var_max_chars = tk.StringVar(value=str(DEFAULT_MAX_CHARS))
+        # [v0.5] 加载持久化配置
+        self._config, self._config_warning = load_config()
+
+        self.var_project_dir = tk.StringVar(value=self._config.last_project_dir)
+        self.var_output_dir = tk.StringVar(value=self._config.last_output_dir)
+        self.var_max_chars = tk.StringVar(value=str(self._config.max_chars))
         self.var_ignore_dirs = tk.StringVar(
-            value=", ".join(sorted(DEFAULT_IGNORE_DIRS))
+            value=", ".join(self._config.ignore_dirs)
         )
         self.var_search = tk.StringVar()
         self.var_status_filter = tk.StringVar(value="全部文件")
@@ -112,6 +116,12 @@ class ScribefoldApp:
         self.var_preview_summary = tk.StringVar(value="尚未扫描文件")
 
         self._build_ui()
+
+        # [v0.5] 窗口关闭时保存配置；配置损坏提示
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if self._config_warning:
+            self._append_log(f"[配置提示] {self._config_warning}")
+
         self.var_project_dir.trace_add("write", self._on_scan_inputs_changed)
         self.var_ignore_dirs.trace_add("write", self._on_scan_inputs_changed)
         self.var_search.trace_add("write", self._on_search_changed)
@@ -642,6 +652,28 @@ class ScribefoldApp:
         raw = self.var_ignore_dirs.get().replace("，", ",")
         return {item.strip() for item in raw.split(",") if item.strip()}
 
+    # ---------- [v0.5] 配置持久化 ----------
+    def _save_current_config(self) -> None:
+        try:
+            max_chars = int(self.var_max_chars.get().strip())
+            if max_chars <= 0:
+                max_chars = self._config.max_chars
+        except ValueError:
+            max_chars = self._config.max_chars
+
+        self._config.last_project_dir = self.var_project_dir.get().strip()
+        self._config.last_output_dir = self.var_output_dir.get().strip()
+        self._config.max_chars = max_chars
+        self._config.ignore_dirs = sorted(self._parse_ignore_dirs())
+        try:
+            save_config(self._config)
+        except OSError:
+            pass
+
+    def _on_close(self) -> None:
+        self._save_current_config()
+        self.root.destroy()
+
     def _set_running_ui(self, running: bool) -> None:
         self._is_running = running
         self.btn_scan.configure(state="disabled" if running else "normal")
@@ -692,6 +724,9 @@ class ScribefoldApp:
             )
             if not proceed:
                 return
+
+        # [v0.5] 参数校验通过后保存配置
+        self._save_current_config()
 
         output_str = self.var_output_dir.get().strip()
         exclude_paths: list[Path] = [Path(output_str)] if output_str else []
@@ -769,6 +804,9 @@ class ScribefoldApp:
         if not selected_entries:
             messagebox.showwarning("未选择文件", "请至少勾选一个要导出的文件。")
             return
+
+        # [v0.5] 参数校验通过后保存配置
+        self._save_current_config()
 
         output_path = Path(output_str)
         self._processed_count = 0

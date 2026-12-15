@@ -1,4 +1,4 @@
-"""Scribefold 核心处理逻辑单元测试（截至 v0.4）。"""
+"""Scribefold 核心处理逻辑单元测试。"""
 
 from __future__ import annotations
 

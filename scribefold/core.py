@@ -1,4 +1,4 @@
-"""Scribefold（折简）v0.1 核心处理逻辑（仅使用 Python 标准库）。"""
+"""Scribefold（折简）核心处理逻辑（仅使用 Python 标准库）。"""
 
 from __future__ import annotations
 

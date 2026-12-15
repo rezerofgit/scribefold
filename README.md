@@ -1,3 +1,5 @@
+[![CI](https://github.com/rezerofgit/scribefold/actions/workflows/ci.yml/badge.svg)](https://github.com/rezerofgit/scribefold/actions/workflows/ci.yml)
+
 # Scribefold · 折简
 
 > Turn scattered files into AI-ready context.

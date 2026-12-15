@@ -1,6 +1,6 @@
 """Scribefold（折简）核心包。"""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from .core import (
     DEFAULT_IGNORE_DIRS,
