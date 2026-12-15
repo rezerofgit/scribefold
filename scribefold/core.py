@@ -391,7 +391,15 @@ def scan_project(
 
             rel_path = full_path.relative_to(root).as_posix()
             lang = detect_language(rel_path)
-            file_type = lang or (ext.lstrip(".").lower() if ext else "text")
+            ext_clean = ext.lstrip(".").lower()
+            if lang:
+                file_type = lang
+            elif not ext_clean:
+                file_type = "text"
+            elif ext_clean.isdigit() or len(ext_clean) > 12:
+                file_type = "other"
+            else:
+                file_type = ext_clean
             sensitive = is_sensitive_file(rel_path, fn, sensitive_patterns)
 
             result.files.append(

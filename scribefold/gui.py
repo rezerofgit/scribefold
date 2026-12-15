@@ -120,12 +120,96 @@ class ScribefoldApp:
             self._bind_drag_and_drop()
 
     def _apply_theme(self) -> None:
-        try:
-            import sv_ttk  # type: ignore[import-not-found]
+        style = ttk.Style(self.root)
+        # 优先使用内置 clam 主题（纯矢量绘制，无贴图拉伸卡顿，且支持自定义配色）
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
 
-            sv_ttk.set_theme("light")
-        except ImportError:
-            pass
+        bg = "#F8FAFC"
+        surface = "#FFFFFF"
+        border = "#CBD5E1"
+        text_fg = "#0F172A"
+        muted_fg = "#475569"
+        accent = "#2563EB"
+        accent_hover = "#1D4ED8"
+        btn_bg = "#E2E8F0"
+        btn_hover = "#CBD5E1"
+
+        self.root.configure(bg=bg)
+
+        default_font = ("Microsoft YaHei UI", 9) if sys.platform == "win32" else ("TkDefaultFont", 10)
+        style.configure(".", font=default_font, background=bg, foreground=text_fg)
+        style.configure("TFrame", background=bg)
+        style.configure("TLabel", background=bg, foreground=text_fg)
+
+        style.configure(
+            "TEntry",
+            fieldbackground=surface,
+            foreground=text_fg,
+            bordercolor=border,
+            lightcolor=border,
+            darkcolor=border,
+            padding=(6, 4),
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground=surface,
+            background=btn_bg,
+            foreground=text_fg,
+            bordercolor=border,
+            padding=(6, 4),
+        )
+        style.map("TCombobox", fieldbackground=[("readonly", surface)])
+
+        style.configure(
+            "TButton",
+            background=btn_bg,
+            foreground=text_fg,
+            bordercolor=border,
+            focusthickness=0,
+            padding=(10, 5),
+        )
+        style.map(
+            "TButton",
+            background=[("active", btn_hover), ("disabled", "#F1F5F9")],
+            foreground=[("disabled", "#94A3B8")],
+        )
+
+        style.configure(
+            "Accent.TButton",
+            background=accent,
+            foreground="#FFFFFF",
+            bordercolor=accent,
+            focusthickness=0,
+            padding=(10, 5),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", accent_hover), ("disabled", "#93C5FD")],
+            foreground=[("disabled", "#EFF6FF")],
+        )
+
+        style.configure(
+            "Treeview",
+            background=surface,
+            fieldbackground=surface,
+            foreground=text_fg,
+            bordercolor=border,
+            rowheight=24,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#F1F5F9",
+            foreground=muted_fg,
+            bordercolor=border,
+            relief="flat",
+            padding=(6, 5),
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#DBEAFE")],
+            foreground=[("selected", text_fg)],
+        )
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self.root, padding=14)
@@ -225,9 +309,9 @@ class ScribefoldApp:
 
         ttk.Label(filter_frame, text="搜索：").pack(side="left")
         self.entry_search = ttk.Entry(
-            filter_frame, textvariable=self.var_search, width=28, state="disabled"
+            filter_frame, textvariable=self.var_search, width=20, state="disabled"
         )
-        self.entry_search.pack(side="left", padx=(4, 12))
+        self.entry_search.pack(side="left", padx=(4, 10))
 
         ttk.Label(filter_frame, text="状态：").pack(side="left")
         self.combo_status = ttk.Combobox(
@@ -235,9 +319,9 @@ class ScribefoldApp:
             textvariable=self.var_status_filter,
             values=("全部文件", "已选中", "未选中", "敏感文件"),
             state="disabled",
-            width=11,
+            width=9,
         )
-        self.combo_status.pack(side="left", padx=(4, 12))
+        self.combo_status.pack(side="left", padx=(4, 10))
         self.combo_status.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
 
         ttk.Label(filter_frame, text="类型：").pack(side="left")
@@ -246,14 +330,14 @@ class ScribefoldApp:
             textvariable=self.var_type_filter,
             values=("全部类型",),
             state="disabled",
-            width=12,
+            width=10,
         )
         self.combo_type.pack(side="left", padx=(4, 0))
         self.combo_type.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
 
         self.btn_select_all = ttk.Button(
             filter_frame,
-            text="全选当前（不含敏感）",
+            text="全选(非敏感)",
             command=self._select_filtered_safe,
             state="disabled",
         )
@@ -261,7 +345,7 @@ class ScribefoldApp:
 
         self.btn_deselect_all = ttk.Button(
             filter_frame,
-            text="全不选当前",
+            text="全不选",
             command=self._deselect_filtered,
             state="disabled",
         )
@@ -273,8 +357,9 @@ class ScribefoldApp:
         ttk.Label(summary_bar, textvariable=self.var_preview_summary).pack(side="left")
 
         # Row 7: Preview Treeview
-        tree_frame = ttk.Frame(container)
+        tree_frame = ttk.Frame(container, height=260)
         tree_frame.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=(2, 6))
+        tree_frame.grid_propagate(False)
         tree_frame.columnconfigure(0, weight=1)
         tree_frame.rowconfigure(0, weight=1)
 
@@ -292,8 +377,8 @@ class ScribefoldApp:
 
         self.tree.column("index", width=55, anchor="center", stretch=False)
         self.tree.column("include", width=55, anchor="center", stretch=False)
-        self.tree.column("rel_path", width=340, anchor="w")
-        self.tree.column("name", width=155, anchor="w")
+        self.tree.column("rel_path", width=340, anchor="w", stretch=True)
+        self.tree.column("name", width=155, anchor="w", stretch=False)
         self.tree.column("size", width=85, anchor="e", stretch=False)
         self.tree.column("file_type", width=85, anchor="center", stretch=False)
         self.tree.column("status", width=105, anchor="center", stretch=False)
@@ -312,14 +397,19 @@ class ScribefoldApp:
         ttk.Label(status_frame, textvariable=self.var_status).pack(side="left")
 
         # Row 9: Log area
+        log_frame = ttk.Frame(container, height=140)
+        log_frame.grid(row=9, column=0, columnspan=3, sticky="nsew")
+        log_frame.grid_propagate(False)
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+
         self.log_text = scrolledtext.ScrolledText(
-            container,
-            height=9,
+            log_frame,
             state="disabled",
             wrap="word",
             font=("Consolas", 9),
         )
-        self.log_text.grid(row=9, column=0, columnspan=3, sticky="nsew")
+        self.log_text.grid(row=0, column=0, sticky="nsew")
 
     def _bind_drag_and_drop(self) -> None:
         try:
