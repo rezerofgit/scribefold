@@ -1,0 +1,54 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pyinstaller
+
+      - name: Run tests before packaging
+        run: python -m pytest -v
+
+      - name: Build Windows EXE
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          pyinstaller --noconfirm --clean --windowed --onefile `
+            --name "Scribefold-$tag-win64" `
+            main.py
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $exe = "dist/Scribefold-$tag-win64.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  Scribefold-$tag-win64.exe" | Out-File -Encoding ascii "dist/Scribefold-$tag-win64.exe.sha256"
+
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/Scribefold-${{ github.ref_name }}-win64.exe
+            dist/Scribefold-${{ github.ref_name }}-win64.exe.sha256
