@@ -9,11 +9,9 @@
 - **操作系统**：Windows（当前首发与主要验证平台）
 - **Python 版本**：Python 3.10 及以上（源码使用了 `from __future__ import annotations`、`str | Path` 联合类型语法及 `dataclasses`）
 - **核心依赖**：
-  - 核心处理模块 `scribefold/core.py` 仅使用 Python 标准库。
-  - GUI 主题依赖 `sv-ttk>=2.6.0`（见 `requirements.txt`；若未安装，GUI 会自动回退到 Tkinter 默认主题）。
-  - 文件夹拖拽为可选增强，若安装 `tkinterdnd2` 则自动启用，未安装不影响核心功能。
-  - 单元测试依赖 `pytest`。
-  - EXE 打包依赖 `pyinstaller`（仅开发者打包时需要）。
+  - 核心处理与桌面 GUI（`core.py`、`gui.py`、`config.py`、`dialogs.py`、`updater.py`）均仅使用 Python 标准库，零第三方必需依赖。
+  - 文件夹拖拽为可选增强，若安装 `tkinterdnd2` 则自动启用。
+  - 单元测试依赖 `pytest`，打包依赖 `pyinstaller`。
 
 ---
 
@@ -59,18 +57,30 @@ python -m scribefold
 python -m pytest -v
 ```
 
-当前 `tests/test_core.py`（共 16 项用例）覆盖以下核心场景：
+当前 `tests/` 共 23 项用例覆盖以下核心场景：
 
-- 多层嵌套目录、空目录及默认忽略目录/文件模式过滤
-- 中文与空格路径、UTF-8 / UTF-8 BOM 读取、二进制文件跳过及 `\r\n` 换行符归一化
-- 不可读文件异常容错（通过 `monkeypatch` 模拟 `PermissionError`，跨平台运行）
-- 动态代码块围栏（含连续反引号内容）
-- 多卷拆分、单卷与多卷头部文件数格式、超长单文件（>200,000 字符）完整保留不截断
-- 超过单文件字节上限时的安全跳过
-- 敏感文件默认识别与排除、基于扫描清单的手动勾选导出
-- 任务取消时清理临时文件且保留输出目录已有文件
-- 系统强制排除目录生效、非普通文件（Socket）安全跳过、达到扫描上限抛出带部分结果的异常
-- 核心导出接口未授权拦截敏感文件、临时文件写入中途失败时的清理
+- **`test_core.py`（16 项）**：
+  - 多层嵌套目录、空目录及默认忽略目录/文件模式过滤
+  - 中文与空格路径、UTF-8 / UTF-8 BOM 读取、二进制文件跳过及 `\r\n` 换行符归一化
+  - 不可读文件异常容错（通过 `monkeypatch` 模拟 `PermissionError`，跨平台运行）
+  - 动态代码块围栏（含连续反引号内容）
+  - 多卷拆分、单卷与多卷头部文件数格式、超长单文件（>200,000 字符）完整保留不截断
+  - 超过单文件字节上限时的安全跳过
+  - 敏感文件默认识别与排除、基于扫描清单的手动勾选导出
+  - 任务取消时清理临时文件且保留输出目录已有文件
+  - 系统强制排除目录生效、非普通文件（Socket）安全跳过、达到扫描上限抛出带部分结果的异常
+  - 核心导出接口未授权拦截敏感文件、临时文件写入中途失败时的清理
+
+- **`test_config.py`（4 项）**：
+  - 配置文件缺失时返回默认值
+  - 保存后读取的配置内容与写入一致（roundtrip）
+  - 配置文件损坏时安全回退并返回警告信息
+  - 字段类型不合法时逐字段回退默认值
+
+- **`test_updater.py`（3 项）**：
+  - 版本号解析与新旧比较
+  - 检测到新版本时正确返回更新信息
+  - 网络异常时返回可读错误且不影响本地功能
 
 ---
 
@@ -107,25 +117,27 @@ pip install pyinstaller
 ### 1. 构建目录版（`--onedir`，推荐先用于本地验证）
 
 ```powershell
-pyinstaller --noconfirm --clean --windowed --onedir --name "Scribefold" --collect-data sv_ttk main.py
+pyinstaller --noconfirm --clean --windowed --onedir --name "Scribefold" main.py
 ```
 
 ### 2. 构建单文件版（`--onefile`，用于 Release 分发）
 
 ```powershell
-pyinstaller --noconfirm --clean --windowed --onefile --name "Scribefold-v0.4.0-win64" --collect-data sv_ttk main.py
+pyinstaller --noconfirm --clean --windowed --onefile --name "Scribefold-v0.5.0-win64" main.py
 ```
+
+> 推送 `v*` Tag 时，GitHub Actions（`.github/workflows/release.yml`）会自动运行测试、构建 EXE 并生成 `.sha256` 校验附件。
 
 > 若环境中安装了 `tkinterdnd2` 并希望打包进 EXE，可额外追加 `--collect-all tkinterdnd2`；若有图标文件，追加 `--icon=assets/icon.ico`。
 
 ### 3. 生成 SHA256 校验值
 
 ```powershell
-Get-FileHash .\dist\Scribefold-v0.4.0-win64.exe -Algorithm SHA256 | Format-List
+Get-FileHash .\dist\Scribefold-v0.5.0-win64.exe -Algorithm SHA256 | Format-List
 ```
 
 ### 4. 分发建议
 
 - **目录版**：将 `dist\Scribefold\` 整个文件夹压缩为 `Scribefold-win64.zip` 分发，用户解压后双击 `Scribefold.exe`。
-- **单文件版**：直接分发 `Scribefold-v0.4.0-win64.exe`，适合只想要单个文件的用户。
+- **单文件版**：直接分发 `Scribefold-v0.5.0-win64.exe`，适合只想要单个文件的用户。
 - **杀毒误报**：PyInstaller 打包的 `.exe` 可能被杀毒软件误报（尤其 `--onefile` 模式），属于已知现象。源码开源可审计，Release 页面提供 SHA256 校验值供用户自行验证。

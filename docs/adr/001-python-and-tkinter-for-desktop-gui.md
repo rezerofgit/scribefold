@@ -30,3 +30,8 @@ Scribefold 的目标是面向不熟悉命令行或不想配置开发环境的 Wi
 - **PySide6 / PyQt6**：界面能力强，但依赖体积大、打包复杂，且 PyQt6 需处理许可证合规问题，不符合当前轻量化与快速验证目标。
 - **Tauri / Electron**：跨平台与 UI 自由度高，但需要引入 Rust/Node.js 构建体系或重写核心 Python 逻辑，开发成本过高。
 - **纯 CLI 工具**：无法满足"普通 Windows 用户双击即用"的核心定位。
+
+## Update（v0.5.0）
+
+- 实测发现第三方主题 `sv-ttk` 在 Windows 高 DPI 下拖动窗口缩放时，因贴图元素纯 CPU 重绘导致严重卡顿。
+- v0.5.0 移除 `sv-ttk`，改用 Tkinter 内置 `clam` 主题配合自定义 `ttk.Style`；窗口缩放恢复流畅，且 GUI 重新回到零第三方必需依赖。
